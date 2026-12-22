@@ -889,4 +889,4 @@ DeerFlow 的流式架构体现了以下工程思想：
 
 ---
 
-**下一步**：阅读第十四章，了解企业级应用案例。
+**下一步**：参考 [附录 A · 配置参考](./appendix-a-config.md) 与 [附录 B · 贡献指南](./appendix-b-contributing.md)，开始你的 DeerFlow 二次开发之旅。

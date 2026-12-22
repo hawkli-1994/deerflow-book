@@ -104,6 +104,7 @@ cp extensions_config.example.json extensions_config.json
 | [第十二章 · 自定义 Skill 开发](./chapters/12-custom-skill.md) | **多模态输出 Skill**（PPT/播客/图片/视频/看板）| - |
 | [第十三章 · Human-in-the-Loop](./chapters/13-human-in-the-loop.md) | 审批节点设计、审批中间件、审计日志 | - |
 | [第十四章 · 企业级应用案例](./chapters/14-enterprise-cases.md) | 多租户隔离、RBAC、审计系统、**多模态内容平台**、知识库集成 | - |
+| [第十五章 · 流式架构](./chapters/15-streaming-architecture.md) ✅ | **五层流式管道**、**StreamBridge**（Memory/Redis）、**SSE 协议与断线重连**、**前端 useStream Hook** | `runtime/stream_bridge/`, `gateway/routers/thread_runs.py`, `frontend/src/core/threads/hooks.ts` |
 
 ### 附录
 
@@ -152,6 +153,14 @@ cp extensions_config.example.json extensions_config.json
 ---
 
 ## 🔄 最新更新
+
+### 2026-12-22 重大更新
+
+新增流式架构深度解析章节，并完善全书导航与贡献流程：
+
+| 章节 | 更新内容 |
+|------|----------|
+| **Chapter 15** | 新增《流式架构》章节，深入剖析 Agent Worker → StreamBridge → Gateway SSE → Nginx → Frontend 五层流式事件管道 |
 
 ### 2026-06-21 重大更新
 
@@ -206,8 +215,8 @@ cp extensions_config.example.json extensions_config.json
 ## 📌 版本信息
 
 - **DeerFlow 版本**: 2.0
-- **书籍版本**: 2026.06
-- **最后更新**: 2026-06-21
+- **书籍版本**: 2026.12
+- **最后更新**: 2026-12-22
 
 ---
 
