@@ -15,6 +15,11 @@
 
 ### 新增
 
+- 新增**第四部分：平台扩展与多端生态**（第十六至十九章），完整覆盖 DeerFlow 2.1–2.3 八大平台子系统：
+  - **第十六章 · 全栈插件体系与 Capability Center**（`chapters/16-plugins-capability-center.md`）：解析 `deerflow_extension_api` 契约、前端资源快照与 CSP 沙箱、Capability Center 个人与平台能力隔离（#27）。
+  - **第十七章 · IM 渠道集成与定时任务调度**（`chapters/17-im-channels-scheduled-tasks.md`）：解析全出站多端 IM 网关、`channel_connections` 绑定、多副本租约、公平定时调度与脱敏主动推送（#27）。
+  - **第十八章 · Computer Use 与智能浏览器控制**（`chapters/18-computer-use-browser-control.md`）：解析 HITL 门控桌面控制（CUA）、Playwright `[ref]` 寻址、DNS 固定 SSRF 防护与 Browser Live 二进制流（#28）。
+  - **第十九章 · Terminal Workbench、Projects 与会话分享**（`chapters/19-tui-projects-sharing.md`）：解析嵌入式 Textual TUI 与无头模式、Projects 指令与受追踪 Project Memory、`/share/<token>` 只读快照与工作区 Fork（#28）。
 - 新增**第十五章 · 流式架构**（`chapters/15-streaming-architecture.md`），深入剖析 Agent Worker → StreamBridge（Memory/Redis）→ Gateway SSE → Nginx → Frontend `useStream` 五层流式事件管道与断线重连机制（#8）。
 - 新增 Pull Request VitePress 构建校验 CI 工作流（`.github/workflows/ci.yml`）（#15）。
 - 新增 Pull Request 模板（`.github/PULL_REQUEST_TEMPLATE.md`），规范章节变更检查清单（#17）。
@@ -23,6 +28,9 @@
 
 ### 变更
 
+- 全面同步上游 `bytedance/deer-flow`（`2.3.0-dev`）源码至**第三章至第十四章**，涵盖嵌入式运行时、中间件链、Skills/MCP、Sandbox/Memory、Sub-Agent/Context 与 HITL/企业实践（#22、#23、#24、#25、#26）。
+- 同步更新**附录 A（配置参考）**与**附录 D（术语表）**，补充 DeerFlow 2.3 新增配置项与核心术语（#24、#28）。
+- 在 `.vitepress/config.mjs` 侧边栏、`README.md` 目录与阅读路径、`index.md` 首页与版本信息及第十七章 ↔ 第十八章页脚中接入第四部分完整导航。
 - 对齐第十五章在 `.vitepress/config.mjs` 侧边栏、`README.md` 目录表与章节页脚中的导航链接（#17）。
 - 升级依赖版本：`nanoid`（3.3.11 → 3.3.18，#12）、`source-map-js`（1.2.1 → 1.2.2，#14）、`vue` 与 `@vue/server-renderer`（#16）。
 

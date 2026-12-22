@@ -377,4 +377,4 @@ async def _send_browser_frame(websocket: WebSocket, data: bytes, *, binary: bool
 
 ---
 
-**下一章**：[第十九章 · Terminal Workbench、Projects 与会话分享](./19-tui-projects-sharing.md)
+**导航**：上一章 [第十七章 · IM 渠道集成与定时任务调度](./17-im-channels-scheduled-tasks.md) ｜ 下一章 [第十九章 · Terminal Workbench、Projects 与会话分享](./19-tui-projects-sharing.md)
