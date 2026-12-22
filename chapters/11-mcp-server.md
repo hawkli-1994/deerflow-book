@@ -1,46 +1,15 @@
 # 第十一章 · MCP Server 集成
 
-
 > **本章目标**：
-> 1. 掌握 MCP（Model Context Protocol）的协议规范与集成方式
-> 2. 理解 MCP Server 在 DeerFlow 中的注册、发现与调用机制
-> 3. 了解常见 MCP Server（GitHub、Slack、PostgreSQL）的配置与使用
+> 1. 掌握基于字典键控 `mcp_servers` 的 `extensions_config.json` Schema（`McpServerConfig` 与 `ExtensionsConfig`）
+> 2. 理解 `MultiServerMCPClient` 参数构建（`build_server_params` / `build_servers_config`）、OAuth 认证与 `ConfigSignature` / `SharedResetMarker` 选择性缓存协调机制
+> 3. 深入剖析 SQL 持久化后台长任务（`McpTaskService`）与多用户个人 MCP 实时权限校验（`personal_mcp_authority`）
 
-> **本章目标**：
-> 1. 理解 MCP 协议架构与 DeerFlow 中的集成位置
-> 2. 掌握 MCP Server 配置、客户端实现与工具适配
-> 3. 了解 OAuth 认证、工具缓存与错误处理策略
+## 11.1 什么是 MCP 与集成位置
 
-## 11.1 什么是 MCP
-
-MCP（Model Context Protocol）是一个开放协议，用于将 AI 模型与外部工具和数据源连接。DeerFlow 原生支持 MCP Server，通过标准化的接口扩展 Agent 能力。
+MCP（Model Context Protocol）是一个开放协议，用于以标准化接口将 AI Agent 与外部工具、数据源和企业系统连接起来。在 DeerFlow 中，MCP 工具与内置工具、沙箱工具和社区工具并列装配到 Agent 的工具列表中：
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                      MCP Architecture                              │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                  │
-│   ┌──────────────┐        ┌──────────────┐      ┌────────────┐ │
-│   │   DeerFlow   │───────→│  MCP Client  │──────→│ MCP Server │ │
-│   │    Agent     │        │              │      │            │ │
-│   └──────────────┘        └──────────────┘      └─────┬──────┘ │
-│                                                        │         │
-│                                                        ▼         │
-│                                                ┌────────────┐   │
-│                                                │  Local FS  │   │
-│                                                │  GitHub    │   │
-│                                                │  Slack     │   │
-│                                                │  Database  │   │
-│                                                └────────────┘   │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-## 11.2 MCP 在 DeerFlow 中的位置
-
-```
-DeerFlow 请求处理流程：
-━━━━━━━━━━━━━━━━━━━━━━
-
 用户请求
     │
     ▼
@@ -49,493 +18,199 @@ Middleware Chain
     ▼
 Agent Core ──→ Model (LLM)
     │              │
-    │              ├─→ 内置 Tools
-    │              ├─→ Sandbox Tools
-    │              ├─→ Community Tools
-    │              └─→ MCP Tools  ◄─── 从这里加载
+    │              ├─→ 内置 Tools（present_files / ask_clarification / ...）
+    │              ├─→ Sandbox Tools（bash / read_file / write_file / ...）
+    │              ├─→ Community Tools（web_search / web_fetch / ...）
+    │              └─→ MCP Tools ◄── MultiServerMCPClient + MCPSessionPool
     │
     ▼
 返回结果
 ```
 
-## 11.3 MCP Server 配置
+与直接手写 JSON-RPC 传输不同，DeerFlow 上游基于 `langchain-mcp-adapters` 的 `MultiServerMCPClient` 实现协议对接，并在其上叠加了 stdio 持久会话池、OAuth Token 轮换管理、内容签名与选择性缓存协调、SQL 持久后台长任务以及多用户个人 MCP 权限隔离。
 
-> **💡 最佳实践**：`auto_load: true` 虽然方便，但在 MCP Server 频繁变更（如开发环境）时会导致工具缓存频繁失效。建议在稳定后关闭 auto_load，改为手动控制刷新。
+## 11.2 MCP Server 配置（`extensions_config.json`）
 
-### 11.3.1 配置格式
+DeerFlow 在 `backend/packages/harness/deerflow/config/extensions_config.py` 中使用 Pydantic 模型 `ExtensionsConfig` 与 `McpServerConfig` 校验 `extensions_config.json`。其中 `mcp_servers` 是一个**以服务器名称为键的字典**（同时支持标准 MCP 别名 `mcpServers`），而不是列表：
+
+```python
+# backend/packages/harness/deerflow/config/extensions_config.py
+
+class ExtensionsConfig(BaseModel):
+    """Unified configuration for MCP servers and skills."""
+
+    middlewares: list[str | ConfiguredMiddlewareSpec] = Field(default_factory=list)
+    mcp_servers: dict[str, McpServerConfig] = Field(
+        default_factory=dict,
+        description="Map of MCP server name to configuration",
+        alias="mcpServers",
+    )
+    skills: dict[str, SkillStateConfig] = Field(default_factory=dict)
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+```
+
+### 11.2.1 完整配置示例（`stdio` / `sse` / `http`）
+
+在 `stdio` 模式下，`command` 必须是**字符串**（可执行程序名或路径），`args` 是**字符串列表**：
 
 ```json
 {
-  "mcp_servers": [
-    {
-      "name": "filesystem",
-      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem"],
-      "args": ["/tmp"],
-      "env": {},
-      "enabled": true
+  "mcp_servers": {
+    "filesystem": {
+      "enabled": true,
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+      "env": {
+        "NODE_ENV": "production"
+      },
+      "description": "受控本地文件系统访问"
     },
-    {
-      "name": "github",
-      "command": ["npx", "-y", "@modelcontextprotocol/server-github"],
-      "args": [],
+    "github": {
+      "enabled": true,
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
       "env": {
         "GITHUB_PERSONAL_ACCESS_TOKEN": "$GITHUB_TOKEN"
       },
-      "enabled": true
+      "description": "GitHub 仓库、Issue 与 PR 操作"
     },
-    {
-      "name": "slack",
-      "command": ["python", "-m", "mcp_server_slack"],
-      "args": [],
-      "env": {
-        "SLACK_BOT_TOKEN": "$SLACK_BOT_TOKEN"
-      },
-      "enabled": false
-    }
-  ]
-}
-```
-
-### 11.3.2 配置字段说明
-
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `name` | string | ✅ | Server 名称，唯一标识 |
-| `command` | string[] | ✅ | 启动命令（数组） |
-| `args` | string[] | ❌ | 命令参数 |
-| `env` | object | ❌ | 环境变量 |
-| `enabled` | boolean | ❌ | 默认 true |
-| `timeout` | number | ❌ | 超时时间（ms） |
-| `type` | string | ❌ | 传输类型：`stdio`/`sse`/`http`，默认 `stdio` |
-| `url` | string | 条件 | HTTP/SSE 传输时的服务器 URL |
-| `headers` | object | ❌ | HTTP/SSE 传输时的额外请求头 |
-| `oauth` | object | ❌ | OAuth 认证配置（见 11.7 节） |
-
-### 11.3.3 环境变量引用
-
-```json
-{
-  "mcp_servers": [
-    {
-      "name": "custom-server",
-      "command": ["python", "server.py"],
-      "env": {
-        "DEBUG": "true",
-        "API_KEY": "$CUSTOM_API_KEY",
-        "DB_URL": "$DATABASE_URL"
-      }
-    }
-  ]
-}
-```
-
-## 11.4 MCP 客户端实现
-
-### 11.4.1 MCP Client 类
-
-```bash
-# packages/harness/deerflow/mcp/client.py
-
-class MCPClient:
-    """
-    MCP 客户端
-    """
-    
-    def __init__(self, config: MCPServerConfig):
-        self.config = config
-        self.process: Optional[subprocess.Popen] = None
-        self.stdin: Optional[asyncio.StreamWriter] = None
-        self.stdout: Optional[asyncio.StreamReader] = None
-        self._tools: Dict[str, MCPTool] = {}
-    
-    async def start(self):
-        """启动 MCP Server"""
-        # 1. 准备环境变量
-        env = os.environ.copy()
-        for key, value in self.config.env.items():
-            if value.startswith("$"):
-                env[key] = os.environ.get(value[1:], "")
-            else:
-                env[key] = value
-        
-        # 2. 启动进程
-        self.process = await asyncio.create_subprocess_exec(
-            *self.config.command,
-            env=env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        
-        # 3. 初始化 stdio
-        self.stdin = self.process.stdin
-        self.stdout = self.process.stdout
-        
-        # 4. 发送初始化请求
-        await self._send_initialize()
-        
-        # 5. 获取可用工具列表
-        await self._fetch_tools()
-    
-    async def _send_initialize(self):
-        """发送初始化请求"""
-        request = {
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {
-                    "tools": {}
-                },
-                "clientInfo": {
-                    "name": "deer-flow",
-                    "version": "2.0"
-                }
-            }
-        }
-        
-        await self._send(request)
-        response = await self._recv()
-        
-        if response.get("error"):
-            raise MCPError(f"Initialize failed: {response['error']}")
-    
-    async def _fetch_tools(self):
-        """获取工具列表"""
-        request = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/list",
-            "params": {}
-        }
-        
-        await self._send(request)
-        response = await self._recv()
-        
-        if "result" in response:
-            for tool in response["result"]["tools"]:
-                self._tools[tool["name"]] = MCPTool(
-                    name=tool["name"],
-                    description=tool.get("description", ""),
-                    input_schema=tool.get("inputSchema", {})
-                )
-```
-
-### 11.4.2 工具调用
-
-```python
-class MCPClient:
-    async def call_tool(
-        self,
-        tool_name: str,
-        arguments: Dict[str, Any]
-    ) -> MCPResult:
-        """
-        调用 MCP 工具
-        """
-        if tool_name not in self._tools:
-            raise MCPError(f"Tool not found: {tool_name}")
-        
-        request = {
-            "jsonrpc": "2.0",
-            "id": self._next_id(),
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": arguments
-            }
-        }
-        
-        await self._send(request)
-        response = await self._recv()
-        
-        if "error" in response:
-            raise MCPError(f"Tool call failed: {response['error']}")
-        
-        result = response["result"]
-        return MCPResult(
-            content=result.get("content", []),
-            is_error=result.get("isError", False)
-        )
-```
-
-## 11.5 MCP 工具适配器
-
-### 11.5.1 适配为 DeerFlow Tool
-
-```python
-# packages/harness/deerflow/mcp/adapter.py
-
-class MCPToolAdapter:
-    """
-    MCP 工具适配器 - 将 MCP 工具转换为 DeerFlow Tool
-    """
-    
-    def __init__(self, mcp_client: MCPClient):
-        self.client = mcp_client
-    
-    def adapt(self, mcp_tool: MCPTool) -> BaseTool:
-        """
-        将 MCP 工具适配为 DeerFlow BaseTool
-        """
-        tool_name = f"mcp_{self.client.config.name}_{mcp_tool.name}"
-        
-        # 动态创建 Tool 类
-        tool_class = self._create_tool_class(
-            name=tool_name,
-            description=mcp_tool.description,
-            input_schema=mcp_tool.input_schema,
-            mcp_client=self.client,
-            mcp_tool_name=mcp_tool.name
-        )
-        
-        return tool_class()
-    
-    def _create_tool_class(
-        self,
-        name: str,
-        description: str,
-        input_schema: Dict,
-        mcp_client: MCPClient,
-        mcp_tool_name: str
-    ):
-        """动态创建 Tool 类"""
-        
-        @tool(name=name, description=description)
-        class MCPDynamicTool:
-            def __enter__(self):
-                return self
-            
-            @classmethod
-            def func(cls, **kwargs) -> str:
-                """同步调用入口（DeerFlow 要求）"""
-                return asyncio.run(
-                    mcp_client.call_tool(mcp_tool_name, kwargs)
-                )
-        
-        return MCPDynamicTool
-```
-
-### 11.5.2 工具注册
-
-```python
-async def load_mcp_tools(
-    config: ExtensionsConfig
-) -> List[BaseTool]:
-    """
-    加载所有 MCP 工具
-    """
-    all_tools = []
-    
-    for server_config in config.mcp_servers:
-        if not server_config.enabled:
-            continue
-        
-        try:
-            # 1. 启动 MCP Client
-            client = MCPClient(server_config)
-            await client.start()
-            
-            # 2. 适配每个工具
-            adapter = MCPToolAdapter(client)
-            for mcp_tool in client.list_tools():
-                tool = adapter.adapt(mcp_tool)
-                all_tools.append(tool)
-            
-            logger.info(
-                f"Loaded {len(client.list_tools())} tools "
-                f"from MCP server: {server_config.name}"
-            )
-            
-        except Exception as e:
-            logger.error(
-                f"Failed to load MCP server {server_config.name}: {e}"
-            )
-            continue
-    
-    return all_tools
-```
-
-## 11.6 MCP Server 实现
-
-### 11.6.1 Server 骨架
-
-```python
-# 示例：自定义 MCP Server
-
-from mcp.server import Server
-from mcp.types import Tool, TextContent
-from pydantic import AnyUrl
-
-server = Server("custom-server")
-
-@server.list_tools()
-async def list_tools() -> List[Tool]:
-    """列出可用工具"""
-    return [
-        Tool(
-            name="query_database",
-            description="执行数据库查询",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "sql": {
-                        "type": "string",
-                        "description": "SQL 查询语句"
-                    }
-                },
-                "required": ["sql"]
-            }
-        ),
-        Tool(
-            name="get_schema",
-            description="获取数据库 Schema",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "table": {
-                        "type": "string",
-                        "description": "表名"
-                    }
-                }
-            }
-        )
-    ]
-
-@server.call_tool()
-async def call_tool(
-    name: str,
-    arguments: Dict[str, Any]
-) -> List[TextContent]:
-    """调用工具"""
-    if name == "query_database":
-        result = await query_database(arguments["sql"])
-        return [TextContent(type="text", text=str(result))]
-    
-    elif name == "get_schema":
-        result = await get_schema(arguments.get("table"))
-        return [TextContent(type="text", text=str(result))]
-    
-    else:
-        raise ValueError(f"Unknown tool: {name}")
-```
-
-### 11.6.2 多种传输方式配置
-
-MCP 支持三种传输方式，通过 `type` 字段指定：
-
-### stdio（标准输入输出）
-
-默认传输方式，通过子进程启动 MCP Server：
-
-```json
-{
-  "mcp_servers": [
-    {
-      "name": "filesystem",
-      "type": "stdio",
-      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem"],
-      "args": ["/tmp"],
-      "env": {
-        "NODE_ENV": "production"
-      }
-    }
-  ]
-}
-```
-
-### sse（Server-Sent Events）
-
-连接到远程 SSE 服务器：
-
-```json
-{
-  "mcp_servers": [
-    {
-      "name": "remote-sse-server",
+    "remote-sse": {
+      "enabled": false,
       "type": "sse",
       "url": "https://mcp.example.com/sse",
       "headers": {
         "X-API-Key": "$MCP_API_KEY"
       }
-    }
-  ]
-}
-```
-
-### http（HTTP 直连）
-
-直接通过 HTTP POST 调用：
-
-```json
-{
-  "mcp_servers": [
-    {
-      "name": "http-api",
+    },
+    "http-api": {
+      "enabled": true,
       "type": "http",
       "url": "https://api.example.com/mcp",
       "headers": {
         "Authorization": "Bearer $API_TOKEN"
-      }
+      },
+      "tool_name_prefix": true,
+      "tool_call_timeout": 60,
+      "session_init_timeout": 30
     }
-  ]
+  }
 }
 ```
 
-## 11.7 OAuth 认证支持
+### 11.2.2 `McpServerConfig` 核心字段说明
 
-> **⚠️ 注意**：OAuth 的 `refresh_token` 也存在过期可能（虽然比 access_token 长很多）。建议实现 refresh 失败的告警机制，避免静默失效导致工具调用失败。
+| 字段 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `enabled` | `bool` | `true` | 是否启用该 MCP Server |
+| `type` | `str` | `"stdio"` | 传输类型：`stdio`、`sse` 或 `http`（大小写不敏感；`streamable_http`、`streamable-http`、`streamablehttp` 会自动归约为 `http`；同时兼容 MCP 规范中的 `transport` 别名） |
+| `command` | `str \| None` | `None` | `stdio` 模式的启动命令字符串（例如 `"npx"`、`"python"`） |
+| `args` | `list[str]` | `[]` | `stdio` 模式的命令行参数列表 |
+| `cwd` | `str \| None` | `None` | `stdio` 子进程工作目录 |
+| `env` | `dict[str, str]` | `{}` | 传给 `stdio` 子进程的环境变量映射，支持 `$ENV_VAR` 引用 |
+| `url` | `str \| None` | `None` | `sse` / `http` 模式的远程服务地址 |
+| `headers` | `dict[str, str]` | `{}` | `sse` / `http` 模式的静态请求头（校验器会拒绝同一请求头的大小写重复拼写，防止凭据覆盖泄露） |
+| `oauth` | `McpOAuthConfig \| None` | `None` | 服务级 OAuth 2.0 认证配置（`client_credentials` 或 `refresh_token`） |
+| `user_oauth` | `McpUserOAuthConfig \| None` | `None` | 面向部署级 HTTP Server 的浏览器端用户 OAuth（与其他凭据模式互斥） |
+| `user_auth` | `McpUserScopedAuthConfig \| None` | `None` | 按 DeerFlow `user_id` 注入用户级 HTTP 请求头或 `stdio` 子进程环境变量 |
+| `headers_from_context` | `McpContextHeadersConfig \| None` | `None` | 从单次请求的 `config.context.secrets` 动态映射 HTTP 请求头 |
+| `agent_auth` | `bool` | `false` | 要求管理员授予的 Agent 身份（仅支持 HTTP） |
+| `tool_name_prefix` | `bool` | `true` | 是否自动为发现的工具添加 `{server_name}_` 前缀，避免跨 Server 重名冲突 |
+| `tool_call_timeout` | `float \| None` | `None` | 单次 stdio 工具调用及所有传输上后台持久任务调用的超时时间（秒） |
+| `session_init_timeout` | `float \| None` | `DEFAULT_MCP_SESSION_INIT_TIMEOUT` | Server 启动握手、工具发现与会话初始化的超时时间（秒） |
+| `routing` / `tools` | `McpRoutingConfig` / `dict` | 默认空 | Server 级与单工具级软路由覆盖 |
+| `task_toolsets` | `list[McpTaskToolsetConfig]` | `[]` | 声明由 `McpTaskService` 托管的 `submit_tool` / `status_tool` / `cancel_tool` 工具组（同一 Server 内各角色工具名必须全局唯一） |
 
-MCP HTTP/SSE 服务器支持 OAuth 2.0 认证，DeerFlow 提供完整的 Token 管理和自动刷新机制。
+## 11.3 `MultiServerMCPClient` 与工具加载
 
-### 11.7.1 OAuthTokenManager 实现
+DeerFlow 没有独立的自定义 JSON-RPC 客户端或适配器文件，而是将连接参数构造与工具加载分别放在 `backend/packages/harness/deerflow/mcp/client.py` 和 `backend/packages/harness/deerflow/mcp/tools.py`。
+
+### 11.3.1 连接参数构建（`build_server_params` 与 `build_servers_config`）
+
+`backend/packages/harness/deerflow/mcp/client.py` 负责将 Pydantic `McpServerConfig` 转换为 `langchain-mcp-adapters` 的 `MultiServerMCPClient` 所需的字典参数：
 
 ```python
-# packages/harness/deerflow/mcp/oauth.py
+# backend/packages/harness/deerflow/mcp/client.py
 
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, Any]:
+    """Build server parameters for MultiServerMCPClient."""
+    transport_type = config.type or "stdio"
+    params: dict[str, Any] = {"transport": transport_type}
 
-@dataclass
-class _OAuthToken:
-    """缓存的 OAuth Token"""
-    access_token: str
-    token_type: str
-    expires_at: datetime
+    if transport_type == "stdio":
+        if not config.command:
+            raise ValueError(f"MCP server '{server_name}' with stdio transport requires 'command' field")
+        params["command"] = config.command
+        params["args"] = config.args
+        if config.cwd:
+            params["cwd"] = config.cwd
+        if config.env:
+            params["env"] = config.env
+    elif transport_type in ("sse", "http"):
+        if not config.url:
+            raise ValueError(f"MCP server '{server_name}' with {transport_type} transport requires 'url' field")
+        params["url"] = config.url
+        if (config.model_extra or {}).get("personal_public_network") is True:
+            from deerflow.mcp.personal_network import personal_httpx_client_factory
+
+            params["httpx_client_factory"] = personal_httpx_client_factory
+        if config.headers:
+            for header_name, header_value in config.headers.items():
+                reason = illegal_header_value_reason(header_value)
+                if reason is not None:
+                    raise ValueError(
+                        f"MCP server '{server_name}' has a header '{header_name}' "
+                        f"that cannot be sent as an HTTP header value: it {reason}"
+                    )
+            params["headers"] = config.headers
+    else:
+        raise ValueError(f"MCP server '{server_name}' has unsupported transport type: {transport_type}")
+
+    return params
 
 
-class OAuthTokenManager:
-    """为 MCP 服务器获取/缓存/刷新 OAuth Token"""
-    
-    def __init__(self, oauth_by_server: dict[str, McpOAuthConfig]):
-        self._oauth_by_server = oauth_by_server
-        self._tokens: dict[str, _OAuthToken] = {}
-        self._locks: dict[str, asyncio.Lock] = {
-            name: asyncio.Lock() for name in oauth_by_server
-        }
-    
-    @classmethod
-    def from_extensions_config(cls, extensions_config: ExtensionsConfig) -> "OAuthTokenManager":
-        """从配置创建 Token 管理器"""
-        oauth_by_server: dict[str, McpOAuthConfig] = {}
-        for server_name, server_config in extensions_config.get_enabled_mcp_servers().items():
-            if server_config.oauth and server_config.oauth.enabled:
-                oauth_by_server[server_name] = server_config.oauth
-        return cls(oauth_by_server)
+def build_servers_config(extensions_config: ExtensionsConfig) -> dict[str, dict[str, Any]]:
+    """Build servers configuration for MultiServerMCPClient."""
+    enabled_servers = extensions_config.get_discoverable_mcp_servers()
+    if not enabled_servers:
+        return {}
+
+    servers_config = {}
+    for server_name, server_config in enabled_servers.items():
+        try:
+            servers_config[server_name] = build_server_params(server_name, server_config)
+        except Exception as e:
+            logger.error(f"Failed to configure MCP server '{server_name}': {e}")
+    return servers_config
 ```
 
-### 11.7.2 支持的授权模式
+其中有两个值得关注的安全细节：
 
-#### Client Credentials（客户端凭证模式）
+1. **HTTP 头值合法性预检（`illegal_header_value_reason`）**：如果静态 Header（常见为 API Key）包含换行符或非法首尾空白，底层 `h11` 会在异常消息中把完整 Header 值回显给模型。`build_server_params()` 提前在配置构造阶段拦截并丢弃该 Server，防止凭据泄露到对话上下文。
+2. **个人公网网络隔离（`personal_httpx_client_factory`）**：对于普通用户保存的个人远端 MCP 连接（带有 `personal_public_network: true` 标记），自动注入公网校验 `httpx_client_factory`，阻止 SSRF 访问内网地址。
 
-适用于服务器间通信：
+### 11.3.2 工具发现、会话池与路径重写（`mcp/tools.py`）
+
+`backend/packages/harness/deerflow/mcp/tools.py` 依托 `MultiServerMCPClient` 完成工具发现，并叠加了多项运行时增强：
+
+- **工具名安全校验（`_VALID_MCP_TOOL_NAME`）**：外部 MCP Server 返回的工具名会被正则 `^[A-Za-z0-9_-]+$` 规范校验，避免延迟加载（deferred）的工具名注入换行符或 Markdown 破坏系统提示词结构。
+- **工具名前缀（`tool_name_prefix`）**：默认开启，按 `{server_name}_{original_tool_name}` 命名（如 `filesystem_read_file`、`github_search_repositories`），避免多 Server 工具重名。
+- **持久 stdio 会话池（`MCPSessionPool`）**：在 `deerflow/mcp/session_pool.py` 中复用 stdio 子进程会话，并通过 `stdio_binding_fingerprint()` 生成不含明文密钥的启动指纹，在配置变更时精准淘汰旧绑定（`StaleMCPBindingError`）。
+- **本地文件路径重写（`_local_uri_to_virtual_path`）**：stdio MCP Server（如 Playwright 截图工具）在当前线程的用户数据目录下生成文件后，返回文本中的本地绝对路径或 `file://` URI 会自动重写为 `/mnt/user-data/...` 虚拟路径，使沙箱和产物 API 可以无缝访问，且绝不暴露线程目录之外的宿主机文件。
+- **同步调用包装（`make_sync_tool_wrapper`）**：在 `deerflow/tools/sync.py` 中统一封装同步调用入口，避免在已运行的事件循环中嵌套 `asyncio.run` 导致死锁。
+
+## 11.4 OAuth 认证支持
+
+对于需要 OAuth 2.0 认证的 `http` / `sse` MCP Server，DeerFlow 在 `backend/packages/harness/deerflow/mcp/oauth.py` 提供了 `OAuthTokenManager`。
+
+### 11.4.1 `client_credentials` 与 `refresh_token` 配置示例
 
 ```json
 {
-  "mcp_servers": [
-    {
-      "name": "enterprise-api",
+  "mcp_servers": {
+    "enterprise-api": {
+      "enabled": true,
       "type": "http",
       "url": "https://api.company.com/mcp",
       "oauth": {
@@ -546,20 +221,9 @@ class OAuthTokenManager:
         "token_url": "https://auth.company.com/oauth/token",
         "scope": "read write"
       }
-    }
-  ]
-}
-```
-
-#### Refresh Token（刷新令牌模式）
-
-适用于需要用户授权的场景：
-
-```json
-{
-  "mcp_servers": [
-    {
-      "name": "user-service",
+    },
+    "user-service": {
+      "enabled": true,
       "type": "sse",
       "url": "https://user-service.example.com/sse",
       "oauth": {
@@ -568,649 +232,321 @@ class OAuthTokenManager:
         "client_id": "$CLIENT_ID",
         "client_secret": "$CLIENT_SECRET",
         "refresh_token": "$REFRESH_TOKEN",
-        "token_url": "https://oauth.example.com/token"
+        "token_url": "https://oauth.example.com/token",
+        "refresh_skew_seconds": 300
       }
     }
-  ]
+  }
 }
 ```
 
-### 11.7.3 Token 自动刷新机制
+### 11.4.2 跨事件循环并发锁与 Token 轮换持久化
+
+上游 `OAuthTokenManager` 针对生产多进程与同步工具调用场景做了两项关键设计：
+
+1. **使用 `threading.Lock` 而非 `asyncio.Lock`**：嵌入式或同步工具包装器会在线程池中为每次调用启动独立的 `asyncio.run()` 事件循环。`asyncio.Lock` 会绑定到首个竞争它的事件循环，跨循环访问会触发 `bound to a different event loop` 错误；`_OAuthState` 使用标准 `threading.Lock` 保障跨线程、跨事件循环刷新安全。
+2. **共享 Token 轮换存储（`McpOAuthTokenStore`）**：在 `refresh_token` 模式下，许多 OAuth 提供商启用单次使用轮换令牌（Rotating Refresh Token）。`OAuthTokenManager` 通过 `oauth_store` 加密持久化轮换后的令牌链；当上游返回 `invalid_grant` 时，抛出 `McpOAuthReauthorizationRequired`，向用户清晰提示需要重新授权（并在密钥不匹配时提示统一各实例的 `DEER_FLOW_CREDENTIALS_KEY`）。
+
+## 11.5 工具缓存、`ConfigSignature`、`SharedResetMarker` 与选择性协调
+
+早期的 MCP 缓存仅依赖配置文件的 `mtime`（修改时间）判断是否失效，但在生产环境中存在明显漏洞：同一秒内连续写入、容器卷/网络文件系统时间戳精度丢失、以及 `git checkout` / `cp -p` 保留旧时间戳时，纯 `mtime >` 比较会漏检变更。
+
+上游 `backend/packages/harness/deerflow/mcp/cache.py` 彻底重构了缓存机制，引入了**内容签名 + 跨进程共享重置标记 + 选择性协调**三位一体架构。
+
+### 11.5.1 三元组内容签名（`ConfigSignature`）
+
+在 `backend/packages/harness/deerflow/config/file_signature.py` 中定义了统一的配置文件签名类型：
 
 ```python
-async def get_authorization_header(self, server_name: str) -> str | None:
-    """获取授权头，自动处理 Token 刷新"""
-    oauth = self._oauth_by_server.get(server_name)
-    if not oauth:
-        return None
-    
-    token = self._tokens.get(server_name)
-    if token and not self._is_expiring(token, oauth):
-        return f"{token.token_type} {token.access_token}"
-    
-    # 使用锁防止并发刷新
-    lock = self._locks[server_name]
-    async with lock:
-        # 双重检查
-        token = self._tokens.get(server_name)
-        if token and not self._is_expiring(token, oauth):
-            return f"{token.token_type} {token.access_token}"
-        
-        # 获取新 Token
-        fresh = await self._fetch_token(oauth)
-        self._tokens[server_name] = fresh
-        logger.info(f"Refreshed OAuth token for MCP server: {server_name}")
-        return f"{fresh.token_type} {fresh.access_token}"
+# backend/packages/harness/deerflow/config/file_signature.py
 
-@staticmethod
-def _is_expiring(token: _OAuthToken, oauth: McpOAuthConfig) -> bool:
-    """检查 Token 是否即将过期"""
-    now = datetime.now(UTC)
-    return token.expires_at <= now + timedelta(seconds=max(oauth.refresh_skew_seconds, 0))
+# (mtime, size, sha256-hexdigest)
+ConfigSignature = tuple[float | None, int | None, str | None]
+
+
+def read_config_with_signature(config_path: Path) -> tuple[bytes, ConfigSignature]:
+    """Read config_path once and return its bytes with the signature of those bytes."""
+    stat_result = config_path.stat()
+    data = config_path.read_bytes()
+    return data, (stat_result.st_mtime, len(data), hashlib.sha256(data).hexdigest())
 ```
 
-### 11.7.4 OAuth 配置字段说明
+- **全量 SHA-256 哈希**：即使同一秒内替换了字节长度完全相同的新内容，`sha256` 也会立即变化。
+- **单次读取绑定签名（`read_config_with_signature`）**：解析的字节与记录的签名来自同一次文件读取，杜绝“先解析旧内容、后探测新签名”导致缓存永久错配的竞态条件。
+- **同时追踪路径与签名（`_config_path` + `_config_signature`）**：切换到另一份 mtime 更旧的配置文件时也能被立即识别。
 
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `enabled` | boolean | ✅ | 是否启用 OAuth |
-| `grant_type` | string | ✅ | 授权类型：`client_credentials` 或 `refresh_token` |
-| `client_id` | string | 条件 | OAuth Client ID |
-| `client_secret` | string | 条件 | OAuth Client Secret |
-| `token_url` | string | ✅ | Token 端点 URL |
-| `refresh_token` | string | 条件 | Refresh Token（refresh_token 模式必需） |
-| `scope` | string | ❌ | 请求权限范围 |
-| `audience` | string | ❌ | 目标受众标识 |
-| `refresh_skew_seconds` | number | ❌ | 提前刷新时间（秒），默认 300 |
-| `token_field` | string | ❌ | Token 字段名，默认 `access_token` |
-| `token_type_field` | string | ❌ | Token 类型字段名，默认 `token_type` |
-| `expires_in_field` | string | ❌ | 过期时间字段名，默认 `expires_in` |
-| `default_token_type` | string | ❌ | 默认 Token 类型，默认 `Bearer` |
-| `extra_token_params` | object | ❌ | 额外 Token 请求参数 |
+### 11.5.2 跨进程缓存重置广播（`SharedResetMarker`）
 
-## 11.8 MCP 工具缓存机制
+即使 `extensions_config.json` 一个字节都没变，远程 MCP Server 也可能动态增删了 `tools/list` 中的工具。当管理员通过 `POST /api/mcp/cache/reset` 触发刷新时，如何通知共享同一配置目录的其他 Gateway Worker 或 Pod？
 
-为避免重复加载 MCP Server，DeerFlow 实现了多层级缓存机制。
-
-### 11.8.1 缓存架构
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    MCP Tool Cache                        │
-├─────────────────────────────────────────────────────────┤
-│                                                          │
-│  ┌──────────────┐    ┌──────────────┐    ┌────────────┐ │
-│  │  Memory Cache │───→│  Lazy Init   │───→│ Config Mtime│ │
-│  │  (_mcp_tools) │    │   Support    │    │   Check    │ │
-│  └──────────────┘    └──────────────┘    └────────────┘ │
-│                                                          │
-│  特性：                                                  │
-│  • 应用级单例缓存                                        │
-│  • 自动检测配置文件变更                                  │
-│  • 支持同步/异步上下文懒加载                            │
-│  • 线程安全的初始化                                      │
-│                                                          │
-└─────────────────────────────────────────────────────────┘
-```
-
-### 11.8.2 MCPToolCache 实现
+`backend/packages/harness/deerflow/config/shared_reset_marker.py` 实现了 `SharedResetMarker` 与 `SharedResetMarkerTracker`，并在 `mcp/cache.py` 中实例化为：
 
 ```python
-# packages/harness/deerflow/mcp/cache.py
+# backend/packages/harness/deerflow/mcp/cache.py
 
-import asyncio
-import os
-from langchain_core.tools import BaseTool
+MCP_CACHE_RESET_MARKER = SharedResetMarker("mcp-cache-reset")
+```
 
-# 全局缓存状态
-_mcp_tools_cache: list[BaseTool] | None = None
-_cache_initialized = False
-_initialization_lock = asyncio.Lock()
-_config_mtime: float | None = None
+工作流程如下：
+
+1. **原子写入隐藏标记文件**：调用 `publish_mcp_tools_cache_reset()` 时，在 `extensions_config_write_lock` 与跨进程文件锁 `extensions_config_file_lock` 保护下，向 `extensions_config.json` 同目录原子写入 `.extensions_config.json.mcp-cache-reset.json`，包含随机生成的 `generation`、`previous_generation` 与 `published_at`。
+2. **先发布后清理（Publish-before-retire）**：先写入共享标记文件，再调用 `reset_mcp_tools_cache()` 清理本进程缓存并关闭持久会话池。如果发布失败则向上抛错，确保不会出现“只有当前 Worker 刷新了”的不一致状态。
+3. **跨 Worker 感知**：其他 Worker 在每次查询缓存前通过 `MCP_CACHE_RESET_MARKER.current_signature(config_path)` 对比上次记录的 `_cache_reset_marker_signature`，一旦变化即在下次查询时淘汰旧会话并重新发现工具。
+
+### 11.5.3 选择性协调（Selective MCP Reconciliation）
+
+`extensions_config.json` 同时包含 `skills`、`middlewares` 和 `mcp_servers`。如果只是切换了一个 Skill 的开关，或者只修改了某一个 MCP Server 的参数，全量销毁并重启所有 MCP Server 会造成不必要的开销与连接抖动。
+
+`backend/packages/harness/deerflow/mcp/cache.py` 引入了**选择性协调机制**：
+
+- **`_effective_mcp_config_snapshot()`**：仅提取 MCP 相关切片（按声明顺序排列的已启用 Server 与归一化后的 `mcpInterceptors`）。如果仅改动了 `skills` 字段，不会触发 MCP 重载。
+- **`_AppliedMcpRevision` 与 `_server_tool_cache`**：缓存按 Server 名称独立保存每个 Server 的发现结果（`_ServerToolCacheEntry(snapshot, interceptors, result)`），并记录进程内已生效的修订基线 `_applied_mcp_revision`（含 `stdio_connections` 指纹映射与 `server_snapshots`）。
+- **`_RECONCILE_SELECTIVE` vs `_RECONCILE_FULL`**：
+  - 当仅增删或修改了部分 Server 且全局 `mcpInterceptors` 未变化时，规划为 `_RECONCILE_SELECTIVE`：仅淘汰变更/移除的 Server 缓存与对应 stdio 绑定，**未变更 Server 的 `BaseTool` 实例与持久会话保持原样复用**。
+  - 当全局 `mcpInterceptors` 变化、收到 `SharedResetMarker` 重置或发生异常回退时，规划为 `_RECONCILE_FULL`：在临界区外通过 `retired_pool.close_all_sync()` 安全关闭旧会话池并重建。
+- **`refresh_mcp_cache_if_active()`**：即使当前所有 MCP Server 都被禁用，工具装配阶段也会调用该函数做轻量失效检查，确保禁用最后一个 Server 时旧会话池能够被及时回收。
+
+## 11.6 SQL 持久化的后台 MCP 长任务（`McpTaskService`）
+
+对于执行时间长达数分钟甚至数小时的外部 MCP 任务（例如视频渲染、大规模数据分析、异步构建流水线），如果阻塞在同步/异步工具调用中等待，极易触发 LLM 或 HTTP 超时，且进程重启后任务状态会彻底丢失。
+
+DeerFlow 在 `backend/app/mcp_tasks/service.py` 中实现了基于 SQL 数据库持久化的 **`McpTaskService`**，将长耗时 MCP 任务彻底移出 Agent 执行循环。
+
+### 11.6.1 `task_toolsets` 声明方式
+
+在 `extensions_config.json` 中，可以为任意支持异步提交/查询/取消模式的 MCP Server 声明 `task_toolsets`：
+
+```json
+{
+  "mcp_servers": {
+    "render-farm": {
+      "enabled": true,
+      "type": "http",
+      "url": "https://render.example.com/mcp",
+      "tool_call_timeout": 30,
+      "task_toolsets": [
+        {
+          "name": "video-render",
+          "submit_tool": "submit_render_job",
+          "status_tool": "get_render_status",
+          "cancel_tool": "cancel_render_job"
+        }
+      ]
+    }
+  }
+}
+```
+
+`McpServerConfig._validate_task_tool_bindings()` 会确保同一个 Server 内不同 toolset 与不同角色（`submit_tool`、`status_tool`、`cancel_tool`）绑定的工具名互不冲突。
+
+### 11.6.2 `McpTaskService` 核心架构与容错机制
+
+```python
+# backend/app/mcp_tasks/service.py
+
+class McpTaskService:
+    """Persist and poll long-running MCP tasks outside the Agent loop."""
+
+    def __init__(
+        self,
+        *,
+        repository,
+        drivers: McpTaskDriverRegistry,
+        poll_interval_seconds: int,
+        lease_seconds: int,
+        max_concurrent_polls: int,
+        max_poll_backoff_seconds: int = 300,
+        input_required_poll_interval_seconds: int = 60,
+        tracking_degraded_after_errors: int = 3,
+        max_result_bytes: int = 65_536,
+        result_preview_max_chars: int = 2_000,
+        launch_notification: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        get_run: Callable[..., Awaitable[Any | None]] | None = None,
+    ) -> None:
+        ...
+```
+
+其生产级设计要点如下：
+
+1. **数据库持久化与租约认领（Lease Ownership）**：每个实例拥有唯一 `_lease_owner`（`hostname:uuid`），按 `lease_seconds` 租约批量认领待轮询任务；如果在控制操作期间失去租约（`_control_lease_lost` 事件置位），`_require_control_lease()` 会立即取消当前协程，避免多实例脑裂重复处理。
+2. **受控并发与指数退避**：通过 `max_concurrent_polls` 限制并发轮询数；遇到临时连接故障（`McpTaskConnectionUnavailableError`）时按指数退避（上限 `max_poll_backoff_seconds`，默认 300 秒），连续失败达到 `tracking_degraded_after_errors`（默认 3 次）后标记追踪降级；当远程任务处于 `input_required` 状态时自动降频至 `input_required_poll_interval_seconds`（默认 60 秒）。
+3. **结果有界存储与产物预览**：错误文本截断至 `_MAX_PERSISTED_ERROR_CHARS`（4,000 字符），任务结果受 `max_result_bytes`（64 KB）与 `result_preview_max_chars`（2,000 字符）约束，超长结果写入产物文件避免撑爆数据库行或上下文窗口。
+4. **异步回调通知与优雅排空**：任务进入终态后，通过 `launch_notification` 触发对应 Thread/Run 的续跑通知（最多重试 `_MAX_NOTIFICATION_ATTEMPTS = 5` 次）；服务停止时通过 `_compensation_tasks` 与 `_CANCELLATION_DRAIN_TIMEOUT_SECONDS`（5 秒）安全释放租约，保证未完成任务可被其他健康实例立刻接管。
+
+## 11.7 多用户个人 MCP 访问控制（`personal_mcp_authority`）
+
+在多用户部署中，普通用户可以在自己的命名空间下添加个人 MCP Server，而管理员可能拥有配置内网或特权 MCP 连接的能力。如果某用户曾经以管理员身份保存过一条特权个人 MCP 连接，随后其管理员角色被撤销，系统必须在**发现阶段**与**每次调用阶段**实时阻断该连接，绝不能复用历史权限缓存。
+
+这一机制由 `backend/packages/harness/deerflow/mcp/personal_access.py`（Harness 抽象策略层）与 `backend/app/gateway/personal_mcp_access.py`（Gateway 实时账户绑定层）共同实现。
+
+### 11.7.1 策略判定与 Fail-Closed 拦截
+
+```python
+# backend/packages/harness/deerflow/mcp/personal_access.py
+
+def requires_admin(server: McpServerConfig) -> bool:
+    # 仅在普通用户策略下显式批准的连接才带有 personal_public_network: true；
+    # 缺失标记（含遗留个人配置）同样视为需要管理员权限。
+    return (server.model_extra or {}).get("personal_public_network") is not True
 
 
-def _get_config_mtime() -> float | None:
-    """获取配置文件修改时间"""
-    from deerflow.config.extensions_config import ExtensionsConfig
-    
-    config_path = ExtensionsConfig.resolve_config_path()
-    if config_path and config_path.exists():
-        return os.path.getmtime(config_path)
-    return None
+async def authorized_personal_config(owner: str, config: ExtensionsConfig) -> ExtensionsConfig:
+    """在工具发现启动或连接之前过滤掉无权访问的特权连接。"""
+    if not any(server.enabled and requires_admin(server) for server in config.mcp_servers.values()) or await _is_current_admin(owner):
+        return config
+    return config.model_copy(
+        update={
+            "mcp_servers": {
+                name: server
+                for name, server in config.mcp_servers.items()
+                if not requires_admin(server)
+            }
+        }
+    )
 
 
-def _is_cache_stale() -> bool:
-    """检查缓存是否因配置文件变更而失效"""
-    global _config_mtime
-    
-    if not _cache_initialized:
-        return False
-    
-    current_mtime = _get_config_mtime()
-    if _config_mtime is None or current_mtime is None:
-        return False
-    
-    if current_mtime > _config_mtime:
-        logger.info(f"MCP config modified, cache is stale")
+async def require_personal_mcp_access(owner: str, server: McpServerConfig) -> None:
+    if requires_admin(server) and not await _is_current_admin(owner):
+        raise ToolException(
+            "Current administrator access is required for this personal MCP connection; "
+            "save it again under your current permissions"
+        )
+```
+
+如果未注册 `_admin_checker` 或查询账户数据库时发生异常，`_is_current_admin()` 一律 **fail-closed 返回 `False`**，绝不沿用先前的管理员状态。
+
+### 11.7.2 Gateway 实时管理员核验（`personal_mcp_authority`）
+
+Gateway 在生命周期启动时通过 `personal_mcp_authority()` 异步上下文管理器将实时账户查询注入 Harness：
+
+```python
+# backend/app/gateway/personal_mcp_access.py
+
+async def _is_current_admin(owner: str) -> bool:
+    if is_auth_disabled() and owner == AUTH_DISABLED_USER_ID:
         return True
-    
-    return False
-```
-
-### 11.8.3 工具初始化和懒加载
-
-```python
-async def initialize_mcp_tools() -> list[BaseTool]:
-    """
-    初始化并缓存 MCP 工具
-    应在应用启动时调用一次
-    """
-    global _mcp_tools_cache, _cache_initialized, _config_mtime
-    
-    async with _initialization_lock:
-        if _cache_initialized:
-            logger.info("MCP tools already initialized")
-            return _mcp_tools_cache or []
-        
-        from deerflow.mcp.tools import get_mcp_tools
-        
-        logger.info("Initializing MCP tools...")
-        _mcp_tools_cache = await get_mcp_tools()
-        _cache_initialized = True
-        _config_mtime = _get_config_mtime()
-        logger.info(f"MCP tools initialized: {len(_mcp_tools_cache)} tool(s)")
-        
-        return _mcp_tools_cache
+    user = await get_local_provider().get_user(owner)
+    return user is not None and user.system_role == "admin"
 
 
-def get_cached_mcp_tools() -> list[BaseTool]:
-    """
-    获取缓存的 MCP 工具（支持懒加载）
-    自动处理配置文件变更检测和重新初始化
-    """
-    global _cache_initialized
-    
-    # 检查缓存是否失效
-    if _is_cache_stale():
-        logger.info("MCP cache is stale, resetting...")
-        reset_mcp_tools_cache()
-    
-    if not _cache_initialized:
-        logger.info("MCP tools not initialized, lazy loading...")
-        try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # 在运行中的事件循环中（如 LangGraph Studio）
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(asyncio.run, initialize_mcp_tools())
-                    future.result()
-            else:
-                loop.run_until_complete(initialize_mcp_tools())
-        except RuntimeError:
-            asyncio.run(initialize_mcp_tools())
-        except Exception as e:
-            logger.error(f"Failed to lazy-initialize MCP tools: {e}")
-            return []
-    
-    return _mcp_tools_cache or []
+@asynccontextmanager
+async def personal_mcp_authority():
+    loop = asyncio.get_running_loop()
 
+    async def check(owner: str) -> bool:
+        if asyncio.get_running_loop() is loop:
+            return await _is_current_admin(owner)
+        # 同步工具发现运行在独立事件循环的装配工作线程中；
+        # 必须将协程投递回 Gateway 主事件循环，避免跨循环复用共享数据库连接池。
+        return await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(_is_current_admin(owner), loop)
+        )
 
-def reset_mcp_tools_cache() -> None:
-    """重置 MCP 工具缓存（用于测试或强制重载）"""
-    global _mcp_tools_cache, _cache_initialized, _config_mtime
-    _mcp_tools_cache = None
-    _cache_initialized = False
-    _config_mtime = None
-    logger.info("MCP tools cache reset")
-```
-
-### 11.8.4 缓存失效策略
-
-缓存会在以下情况下自动失效并重载：
-
-1. **配置文件修改**：检测到 `extensions_config.json` 文件修改时间变化
-2. **手动重置**：调用 `reset_mcp_tools_cache()`
-3. **进程重启**：应用重启后重新初始化
-
-```
-Gateway API（进程 A）        LangGraph（进程 B）
-       │                           │
-       │  修改 extensions_config   │
-       │──────────────────────────→│
-       │                           │
-       │                           ▼
-       │                    检测 mtime 变化
-       │                           │
-       │                           ▼
-       │                    自动重置缓存
-       │                           │
-       │                           ▼
-       │                    下次调用时重载
-```
-
-## 11.9 工具名前缀处理
-
-为避免不同 MCP Server 之间的工具名冲突，DeerFlow 自动为工具名添加前缀。
-
-### 11.9.1 前缀格式
-
-```
-{server_name}_{original_tool_name}
-
-示例：
-• filesystem_read_file
-• github_search_repositories
-• slack_post_message
-```
-
-### 11.9.2 配置方式
-
-在 `get_mcp_tools()` 中启用前缀：
-
-```python
-# packages/harness/deerflow/mcp/tools.py
-
-client = MultiServerMCPClient(
-    servers_config, 
-    tool_interceptors=tool_interceptors, 
-    tool_name_prefix=True  # 启用工具名前缀
-)
-```
-
-如果不需要前缀（确保无冲突时），可以禁用：
-
-```python
-client = MultiServerMCPClient(
-    servers_config,
-    tool_name_prefix=False
-)
-```
-
-## 11.10 错误处理和重试
-
-> **🏢 企业级建议**：MCP Server 的不可用不应导致整个 Agent 流程崩溃。建议在 `call_tool` 层实现 graceful degradation：单个工具失败时返回空结果并记录，而不是抛出异常终止流程。
-
-### 11.10.1 连接错误处理
-
-```python
-# packages/harness/deerflow/mcp/tools.py
-
-async def get_mcp_tools() -> list[BaseTool]:
+    previous = set_personal_mcp_admin_checker(check)
     try:
-        from langchain_mcp_adapters.client import MultiServerMCPClient
-    except ImportError:
-        logger.warning("langchain-mcp-adapters not installed")
-        return []
-    
-    extensions_config = ExtensionsConfig.from_file()
-    servers_config = build_servers_config(extensions_config)
-    
-    if not servers_config:
-        logger.info("No enabled MCP servers configured")
-        return []
-    
-    try:
-        client = MultiServerMCPClient(servers_config, ...)
-        tools = await client.get_tools()
-        logger.info(f"Successfully loaded {len(tools)} tool(s)")
-        return tools
-    except Exception as e:
-        logger.error(f"Failed to load MCP tools: {e}", exc_info=True)
-        return []  # 优雅降级：返回空列表而非抛出异常
+        yield
+    finally:
+        set_personal_mcp_admin_checker(previous)
 ```
 
-### 11.10.2 工具调用错误处理
+这段实现优雅地解决了两个关键问题：
+1. **实时权威性**：每次校验都直接通过 `get_local_provider().get_user(owner)` 读取最新 `system_role == "admin"`，角色降权即时生效。
+2. **跨线程事件循环安全**：当工具发现跑在后台装配线程的独立事件循环时，自动通过 `asyncio.run_coroutine_threadsafe(..., loop)` 调度回 Gateway 持有数据库连接池的主循环执行查询。
+
+## 11.8 常见 MCP Server 配置与自定义 Server 骨架
+
+### 11.8.1 常见企业 MCP Server 配置（字典键控格式）
+
+```json
+{
+  "mcp_servers": {
+    "filesystem": {
+      "enabled": true,
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/mnt/shared-docs"],
+      "description": "只读/受控目录文件访问"
+    },
+    "github": {
+      "enabled": true,
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "$GITHUB_TOKEN"
+      },
+      "description": "GitHub 代码检索与 PR 管理"
+    },
+    "postgres": {
+      "enabled": true,
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/mydb"],
+      "description": "PostgreSQL 只读数据查询"
+    }
+  }
+}
+```
+
+### 11.8.2 自定义 Python MCP Server 最小骨架
+
+使用官方 `mcp` Python SDK 即可快速编写可接入 DeerFlow 的自定义 MCP Server：
 
 ```python
-def _make_sync_tool_wrapper(coro: Callable[..., Any], tool_name: str) -> Callable[..., Any]:
-    """为异步工具创建同步包装器，包含错误处理"""
-    
-    def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        
-        try:
-            if loop is not None and loop.is_running():
-                # 使用线程池避免嵌套事件循环问题
-                future = _SYNC_TOOL_EXECUTOR.submit(asyncio.run, coro(*args, **kwargs))
-                return future.result()
-            else:
-                return asyncio.run(coro(*args, **kwargs))
-        except Exception as e:
-            logger.error(f"Error invoking MCP tool '{tool_name}': {e}", exc_info=True)
-            raise  # 抛出具体错误供上层处理
-    
-    return sync_wrapper
-```
-
-### 11.10.3 配置验证错误
-
-```python
-# packages/harness/deerflow/mcp/client.py
-
-def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, Any]:
-    transport_type = config.type or "stdio"
-    
-    if transport_type == "stdio":
-        if not config.command:
-            raise ValueError(f"MCP server '{server_name}' with stdio transport requires 'command' field")
-        # ...
-    elif transport_type in ("sse", "http"):
-        if not config.url:
-            raise ValueError(f"MCP server '{server_name}' with {transport_type} transport requires 'url' field")
-        # ...
-    else:
-        raise ValueError(f"MCP server '{server_name}' has unsupported transport type: {transport_type}")
-```
-
-### 11.10.4 错误处理策略总结
-
-| 错误类型 | 处理方式 | 日志级别 |
-|----------|----------|----------|
-| 依赖缺失 | 返回空列表，记录警告 | WARNING |
-| 配置错误 | 抛出异常，阻止启动 | ERROR |
-| 连接失败 | 记录错误，跳过该服务器 | ERROR |
-| 工具调用失败 | 抛出异常，由 Agent 处理 | ERROR |
-| Token 刷新失败 | 抛出异常，中断请求 | ERROR |
-
-## 11.11 常用 MCP Servers
-
-### 11.11.1 文件系统
-
-```bash
-npx -y @modelcontextprotocol/server-filesystem /path/to/allowed/directory
-```
-
-**工具：**
-- `read_file` - 读取文件
-- `read_multiple_files` - 批量读取
-- `write_file` - 写入文件
-- `edit_file` - 编辑文件
-- `create_directory` - 创建目录
-- `list_directory` - 列出目录
-
-### 11.11.2 GitHub
-
-```bash
-npx -y @modelcontextprotocol/server-github
-# 需要 GITHUB_PERSONAL_ACCESS_TOKEN 环境变量
-```
-
-**工具：**
-- `search_repositories` - 搜索仓库
-- `get_file_contents` - 获取文件内容
-- `create_or_update_file` - 创建/更新文件
-- `list_pull_requests` - 列出 PR
-- `create_pull_request` - 创建 PR
-
-### 11.11.3 Slack
-
-```bash
-# 需要 SLACK_BOT_TOKEN 环境变量
-python -m mcp_server_slack
-```
-
-**工具：**
-- `post_message` - 发送消息
-- `search_messages` - 搜索消息
-- `list_channels` - 列出频道
-- `get_channel_history` - 获取频道历史
-
-### 11.11.4 PostgreSQL
-
-```bash
-npx -y @modelcontextprotocol/server-postgres postgresql://localhost/mydb
-```
-
-**工具：**
-- `query` - 执行查询
-- `execute` - 执行 DDL/DML
-- `list_tables` - 列出表
-
-## 11.12 二次开发：企业 MCP 集成
-
-### 11.12.1 企业数据库 MCP Server
-
-```python
-# deerflow/mcp/enterprise_db.py
-
 from mcp.server import Server
-from mcp.types import Tool, TextContent
-import asyncpg
+from mcp.types import TextContent, Tool
 
 server = Server("enterprise-db")
 
-class EnterpriseDBServer:
-    """
-    企业数据库 MCP Server
-    支持：
-    - 租户隔离
-    - SQL 审计
-    - 权限控制
-    """
-    
-    def __init__(self, tenant_resolver: TenantResolver):
-        self.tenant_resolver = tenant_resolver
-        self.pool: asyncpg.Pool = None
-    
-    async def connect(self, dsn: str):
-        """建立连接池"""
-        self.pool = await asyncpg.create_pool(
-            dsn,
-            min_size=5,
-            max_size=20
+
+@server.list_tools()
+async def list_tools() -> list[Tool]:
+    return [
+        Tool(
+            name="query_readonly",
+            description="执行只读 SQL 查询",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "sql": {"type": "string", "description": "SELECT 查询语句"}
+                },
+                "required": ["sql"],
+            },
         )
-    
-    @server.list_tools()
-    async def list_tools(self) -> List[Tool]:
-        return [
-            Tool(
-                name="query",
-                description="执行只读查询",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "sql": {
-                            "type": "string",
-                            "description": "SELECT 查询语句"
-                        },
-                        "params": {
-                            "type": "array",
-                            "description": "查询参数"
-                        }
-                    },
-                    "required": ["sql"]
-                }
-            ),
-            Tool(
-                name="get_table_info",
-                description="获取表结构信息",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "schema": {"type": "string"},
-                        "table": {"type": "string"}
-                    },
-                    "required": ["schema", "table"]
-                }
-            )
-        ]
-    
-    @server.call_tool()
-    async def call_tool(
-        self,
-        name: str,
-        arguments: Dict[str, Any]
-    ) -> List[TextContent]:
-        tenant = self.tenant_resolver.get_current()
-        
-        async with self.pool.acquire() as conn:
-            # 注入租户过滤
-            if name == "query":
-                sql = self._add_tenant_filter(
-                    arguments["sql"],
-                    tenant.tenant_id
-                )
-                
-                # 审计日志
-                await self.audit_log.log(
-                    event_type=AuditEventType.DATA_READ,
-                    sql=sql,
-                    tenant_id=tenant.tenant_id
-                )
-                
-                results = await conn.fetch(sql, *arguments.get("params", []))
-                return [TextContent(type="text", text=json.dumps(results))]
-            
-            elif name == "get_table_info":
-                # 仅返回有权限的表信息
-                allowed = await self._get_allowed_tables(tenant)
-                schema = arguments["schema"]
-                table = arguments["table"]
-                
-                if table not in allowed.get(schema, []):
-                    raise PermissionError(f"No access to {schema}.{table}")
-                
-                info = await self._fetch_table_info(conn, schema, table)
-                return [TextContent(type="text", text=json.dumps(info))]
+    ]
+
+
+@server.call_tool()
+async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+    if name == "query_readonly":
+        # 在此处执行租户校验、只读限制与审计日志记录
+        return [TextContent(type="text", text="[]")]
+    raise ValueError(f"Unknown tool: {name}")
 ```
 
-### 11.12.2 企业内部 API MCP Server
+将其以 `stdio` 方式注册到 `extensions_config.json`（`command` 为 `"python"`，`args` 为 `["-m", "my_company.mcp_db_server"]`）即可被 `MultiServerMCPClient` 自动发现并生成 `enterprise-db_query_readonly` 工具。
 
-```python
-# deerflow/mcp/corporate_api.py
+### 11.8.3 错误处理策略总结
 
-class CorporateAPIServer:
-    """
-    企业内部 API MCP Server
-    """
-    
-    def __init__(
-        self,
-        api_base: str,
-        auth_handler: CorporateAuth
-    ):
-        self.api_base = api_base
-        self.auth = auth_handler
-    
-    @server.list_tools()
-    async def list_tools(self) -> List[Tool]:
-        return [
-            Tool(
-                name="search_documents",
-                description="搜索企业文档",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                        "filters": {
-                            "type": "object",
-                            "properties": {
-                                "department": {"type": "string"},
-                                "doc_type": {"type": "string"}
-                            }
-                        }
-                    },
-                    "required": ["query"]
-                }
-            ),
-            Tool(
-                name="get_employee",
-                description="查询员工信息",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "employee_id": {"type": "string"}
-                    }
-                }
-            ),
-            Tool(
-                name="submit_expense",
-                description="提交报销申请",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "amount": {"type": "number"},
-                        "category": {"type": "string"},
-                        "description": {"type": "string"},
-                        "receipts": {"type": "array"}
-                    },
-                    "required": ["amount", "category"]
-                }
-            )
-        ]
-    
-    @server.call_tool()
-    async def call_tool(
-        self,
-        name: str,
-        arguments: Dict[str, Any]
-    ) -> List[TextContent]:
-        tenant = self.tenant_resolver.get_current()
-        token = await self.auth.get_token(tenant)
-        
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "X-Tenant-ID": tenant.tenant_id
-        }
-        
-        async with aiohttp.ClientSession() as session:
-            if name == "search_documents":
-                resp = await session.post(
-                    f"{self.api_base}/documents/search",
-                    json=arguments,
-                    headers=headers
-                )
-            
-            elif name == "get_employee":
-                resp = await session.get(
-                    f"{self.api_base}/employees/{arguments['employee_id']}",
-                    headers=headers
-                )
-            
-            elif name == "submit_expense":
-                resp = await session.post(
-                    f"{self.api_base}/expenses",
-                    json=arguments,
-                    headers=headers
-                )
-            
-            data = await resp.json()
-            return [TextContent(type="text", text=json.dumps(data))]
-```
-
-## 11.13 小结
-
-| 主题 | 说明 |
-|------|------|
-| **MCP 协议** | 标准化的 AI 与外部工具连接协议 |
-| **DeerFlow 支持** | 原生集成，通过 extensions_config.json 配置 |
-| **传输方式** | 支持 stdio、sse、http 三种传输 |
-| **OAuth 认证** | 支持 client_credentials 和 refresh_token 模式，自动刷新 |
-| **工具缓存** | 内存缓存 + 配置文件变更检测 + 懒加载 |
-| **工具名前缀** | 自动添加 `{server_name}_` 前缀避免冲突 |
-| **错误处理** | 优雅降级、详细日志、配置验证 |
-| **常用 Servers** | 文件系统、GitHub、Slack、PostgreSQL |
-| **企业扩展** | 企业数据库、企业 API |
-
-MCP 是 DeerFlow 扩展能力的核心途径。通过完善的 OAuth 支持、缓存机制和错误处理，DeerFlow 可以稳定、高效地集成各类 MCP Server，实现与企业现有系统的无缝连接。
-
+| 场景 | DeerFlow 源码处理策略 |
+|------|-----------------------|
+| 单台 MCP Server 配置非法（如缺少 `command`/`url` 或 Header 含非法字符） | `build_servers_config()` 记录错误并跳过该 Server，不影响其余 Server 加载 |
+| 配置文件临时不可读或丢失 | `mcp/cache.py` 保留最近一次有效工具快照（fail-soft），避免热路径崩溃 |
+| OAuth `refresh_token` 被撤销（`invalid_grant`） | 抛出 `McpOAuthReauthorizationRequired`，提示重新授权而不泄露令牌内容 |
+| 后台长任务轮询临时超时或断连 | `McpTaskService` 指数退避重试，达到退化阈值后标记降级状态 |
+| 非管理员尝试访问特权个人 MCP | `authorized_personal_config()` 发现前过滤，`require_personal_mcp_access()` 调用前 fail-closed 抛出 `ToolException` |
 
 ## 本章小结
 
-本章深入解析了 MCP（Model Context Protocol）在 DeerFlow 中的集成与应用：
+本章对照上游 `bytedance/deer-flow` 源码，系统剖析了 MCP 集成的完整工程体系：
 
-1. **MCP 协议**：标准化接口连接 LLM 与外部工具/数据源，DeerFlow 通过 MCP Client 适配器实现原生支持。
-2. **注册发现**：MCP Server 通过 extensions_config.json 配置，运行时自动发现工具列表与参数模式。
-3. **错误处理**：连接失败、调用超时、参数错误等异常通过重试机制与降级策略保证系统稳定性。
-4. **常见 Server**：GitHub（代码管理）、Slack（消息通知）、PostgreSQL（数据查询）等企业级工具的标准化接入。
+1. **字典键控配置**：`extensions_config.json` 通过 `ExtensionsConfig` 与 `McpServerConfig` 校验字典键控的 `mcp_servers`，`stdio` 传输使用字符串 `command` 与列表 `args`，并支持 `sse` / `http`（含 `transport` 与 `streamable_http` 别名）及多种凭据注入模式。
+2. **`MultiServerMCPClient` 与工具装配**：`mcp/client.py` 的 `build_server_params()` / `build_servers_config()` 构造连接参数，`mcp/tools.py` 叠加工具名正则校验、`tool_name_prefix`、`MCPSessionPool` 持久会话池及 `/mnt/user-data/...` 虚拟路径重写。
+3. **内容签名与选择性协调**：`mcp/cache.py` 用三元组 `ConfigSignature` `(mtime, size, sha256)` 替代纯 `mtime`，配合 `SharedResetMarker` 实现跨 Worker 广播刷新，并通过 `_AppliedMcpRevision` 与 `_server_tool_cache` 实现按 Server 粒度的选择性协调。
+4. **SQL 持久后台任务与个人权限隔离**：`McpTaskService`（`backend/app/mcp_tasks/service.py`）以租约与退避机制托管长耗时任务；`personal_mcp_authority`（`backend/app/gateway/personal_mcp_access.py`）以实时管理员核验保障多用户个人 MCP 安全隔离。
 
-> **💡 最佳实践**：为 MCP Server 配置 tool_name_prefix=True 防止工具名冲突，尤其在同时使用多个 MCP Server 时。
+> **💡 最佳实践**：在多 MCP Server 部署中保持 `tool_name_prefix: true` 并为所有远端 Server 配置合理的 `session_init_timeout` 与 `tool_call_timeout`，防止单台外部服务挂起拖慢整个 Agent 装配流程。
 
 ---
 
-**下一步**：阅读第十二章，学习自定义 Skill 的开发流程与多模态实战案例。
-
+**下一步**：阅读第十二章，学习自定义 Markdown Skill 的编写规范、安装校验、安全扫描与演化工作流。
