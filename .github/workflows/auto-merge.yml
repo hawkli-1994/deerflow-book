@@ -1,0 +1,302 @@
+name: Auto Merge
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Optional PR number to re-check and auto-merge (leave blank to check all open PRs targeting main)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+  checks: read
+
+# Serialize merges into main without cancelling an in-flight merge.
+concurrency:
+  group: auto-merge-main
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success')
+    steps:
+      - name: Evaluate safety gates, merge trusted PRs, and dispatch deploy
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const fullRepoName = `${owner}/${repo}`;
+
+            // Explicitly allowlisted trusted actors (excludes renovate[bot] and external forks).
+            const ALLOWED_AUTHORS = new Set([
+              'google-labs-stitch[bot]',
+              'dependabot[bot]',
+              'hawkli-1994',
+            ]);
+
+            const OPT_OUT_LABELS = new Set(['do-not-merge', 'hold', 'wip']);
+            const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
+            const REQUIRED_CHECK_NAME = 'build';
+
+            async function getCandidatePRs() {
+              if (context.eventName === 'workflow_dispatch') {
+                const rawPrNumber = (process.env.PR_NUMBER || '').trim();
+                if (rawPrNumber) {
+                  if (!/^\d+$/.test(rawPrNumber)) {
+                    core.setFailed(`Invalid pr_number input: "${rawPrNumber}". Expected a positive integer.`);
+                    return [];
+                  }
+                  const pullNumber = Number(rawPrNumber);
+                  const { data: pr } = await github.rest.pulls.get({
+                    owner,
+                    repo,
+                    pull_number: pullNumber,
+                  });
+                  return [{ pr, expectedHeadSha: pr.head.sha }];
+                }
+
+                const openPRs = await github.paginate(github.rest.pulls.list, {
+                  owner,
+                  repo,
+                  state: 'open',
+                  base: 'main',
+                  per_page: 100,
+                });
+
+                const candidates = [];
+                for (const item of openPRs) {
+                  const { data: pr } = await github.rest.pulls.get({
+                    owner,
+                    repo,
+                    pull_number: item.number,
+                  });
+                  candidates.push({ pr, expectedHeadSha: pr.head.sha });
+                }
+                return candidates;
+              }
+
+              // workflow_run path
+              const workflowRun = context.payload.workflow_run;
+              if (!workflowRun) {
+                core.info('No workflow_run payload found; skipping.');
+                return [];
+              }
+              if (workflowRun.event !== 'pull_request' || workflowRun.conclusion !== 'success') {
+                core.info(
+                  `Skipping workflow_run (event=${workflowRun.event}, conclusion=${workflowRun.conclusion}).`
+                );
+                return [];
+              }
+
+              const headSha = workflowRun.head_sha;
+              const prNumbers = new Set();
+
+              for (const prRef of workflowRun.pull_requests || []) {
+                if (prRef && prRef.number) {
+                  prNumbers.add(prRef.number);
+                }
+              }
+
+              // Fallback lookup via pulls.list since workflow_run.pull_requests can be empty.
+              const openPRs = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                base: 'main',
+                per_page: 100,
+              });
+              for (const item of openPRs) {
+                if (item.head && item.head.sha === headSha) {
+                  prNumbers.add(item.number);
+                }
+              }
+
+              const candidates = [];
+              for (const pullNumber of prNumbers) {
+                const { data: pr } = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: pullNumber,
+                });
+                candidates.push({ pr, expectedHeadSha: headSha });
+              }
+              return candidates;
+            }
+
+            async function verifyCheckRuns(headSha, prNumber) {
+              const checkRuns = await github.paginate(github.rest.checks.listForRef, {
+                owner,
+                repo,
+                ref: headSha,
+                per_page: 100,
+              });
+
+              // Keep the latest check run (highest id) per check name to handle re-runs.
+              const latestByName = new Map();
+              for (const run of checkRuns) {
+                const prev = latestByName.get(run.name);
+                if (!prev || run.id > prev.id) {
+                  latestByName.set(run.name, run);
+                }
+              }
+
+              const buildCheck = latestByName.get(REQUIRED_CHECK_NAME);
+              if (!buildCheck) {
+                core.info(`Skipping PR #${prNumber}: required CI check "${REQUIRED_CHECK_NAME}" not found on ${headSha}.`);
+                return false;
+              }
+              if (buildCheck.status !== 'completed' || buildCheck.conclusion !== 'success') {
+                core.info(
+                  `Skipping PR #${prNumber}: required CI check "${REQUIRED_CHECK_NAME}" is not green (status=${buildCheck.status}, conclusion=${buildCheck.conclusion}).`
+                );
+                return false;
+              }
+
+              for (const run of latestByName.values()) {
+                if (run.status !== 'completed') {
+                  core.info(`Skipping PR #${prNumber}: check "${run.name}" is still ${run.status}.`);
+                  return false;
+                }
+                if (!PASSING_CONCLUSIONS.has(run.conclusion)) {
+                  core.info(
+                    `Skipping PR #${prNumber}: check "${run.name}" has non-passing conclusion "${run.conclusion}".`
+                  );
+                  return false;
+                }
+              }
+
+              return true;
+            }
+
+            async function mergePullRequest(pr) {
+              const baseParams = {
+                owner,
+                repo,
+                pull_number: pr.number,
+                sha: pr.head.sha,
+              };
+
+              try {
+                await github.rest.pulls.merge({
+                  ...baseParams,
+                  merge_method: 'squash',
+                });
+                core.info(`Merged PR #${pr.number} (${pr.title}) via squash.`);
+                return true;
+              } catch (err) {
+                const message = err && err.message ? err.message : String(err);
+                if (err && err.status === 405 && /squash/i.test(message)) {
+                  core.info(`Squash merge is disabled on ${fullRepoName}; falling back to standard merge for PR #${pr.number}.`);
+                  await github.rest.pulls.merge({
+                    ...baseParams,
+                    merge_method: 'merge',
+                  });
+                  core.info(`Merged PR #${pr.number} (${pr.title}) via merge.`);
+                  return true;
+                }
+                throw err;
+              }
+            }
+
+            const candidates = await getCandidatePRs();
+            if (candidates.length === 0) {
+              core.info('No matching open PRs found for auto-merge.');
+              return;
+            }
+
+            let mergedCount = 0;
+
+            for (const { pr, expectedHeadSha } of candidates) {
+              if (pr.state !== 'open') {
+                core.info(`Skipping PR #${pr.number}: state is "${pr.state}".`);
+                continue;
+              }
+              if (pr.draft) {
+                core.info(`Skipping PR #${pr.number}: PR is a draft.`);
+                continue;
+              }
+              if (!pr.base || pr.base.ref !== 'main') {
+                core.info(`Skipping PR #${pr.number}: base branch is "${pr.base?.ref}", expected "main".`);
+                continue;
+              }
+              if (!pr.head || !pr.head.repo || pr.head.repo.full_name !== fullRepoName) {
+                core.info(
+                  `Skipping PR #${pr.number}: cross-repository fork PR (${pr.head?.repo?.full_name || 'unknown'}).`
+                );
+                continue;
+              }
+              if (pr.head.sha !== expectedHeadSha) {
+                core.info(
+                  `Skipping PR #${pr.number}: head SHA changed (${pr.head.sha} !== ${expectedHeadSha}).`
+                );
+                continue;
+              }
+
+              const author = pr.user?.login || '';
+              if (!ALLOWED_AUTHORS.has(author)) {
+                core.info(`Skipping PR #${pr.number}: author "${author}" is not in the allowlist.`);
+                continue;
+              }
+
+              const optOutLabel = (pr.labels || []).find((label) =>
+                OPT_OUT_LABELS.has((label.name || '').toLowerCase())
+              );
+              if (optOutLabel) {
+                core.info(`Skipping PR #${pr.number}: carries opt-out label "${optOutLabel.name}".`);
+                continue;
+              }
+
+              if (pr.mergeable === false) {
+                core.info(`Skipping PR #${pr.number}: PR is not mergeable (e.g. merge conflicts).`);
+                continue;
+              }
+
+              const checksOk = await verifyCheckRuns(pr.head.sha, pr.number);
+              if (!checksOk) {
+                continue;
+              }
+
+              try {
+                const merged = await mergePullRequest(pr);
+                if (merged) {
+                  mergedCount += 1;
+                }
+              } catch (mergeErr) {
+                core.warning(
+                  `Could not merge PR #${pr.number}: ${mergeErr && mergeErr.message ? mergeErr.message : mergeErr}`
+                );
+              }
+            }
+
+            // Merges performed with GITHUB_TOKEN do not trigger on: push workflows,
+            // so dispatch deploy.yml on main explicitly after a successful merge.
+            if (mergedCount > 0) {
+              try {
+                await github.rest.actions.createWorkflowDispatch({
+                  owner,
+                  repo,
+                  workflow_id: 'deploy.yml',
+                  ref: 'main',
+                });
+                core.info(`Dispatched deploy.yml on main after merging ${mergedCount} PR(s).`);
+              } catch (dispatchErr) {
+                core.warning(
+                  `Merged ${mergedCount} PR(s), but failed to dispatch deploy.yml: ${
+                    dispatchErr && dispatchErr.message ? dispatchErr.message : dispatchErr
+                  }`
+                );
+              }
+            }
