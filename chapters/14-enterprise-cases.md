@@ -1342,4 +1342,4 @@ enterprise:
 
 ---
 
-**下一步**：参考附录 A（配置参考）与附录 B（贡献指南），开始你的 DeerFlow 二次开发之旅。
+**下一步**：阅读 [第十五章 · 流式架构](./15-streaming-architecture.md)，深入理解 DeerFlow 端到端实时流式响应与 SSE 事件管道。
