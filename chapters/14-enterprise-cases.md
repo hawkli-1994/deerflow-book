@@ -1,1227 +1,555 @@
 # 第十四章 · DeerFlow 企业级应用案例
 
-
 > **本章目标**：
-> 1. 掌握企业级 DeerFlow 的架构设计与多租户隔离
-> 2. 理解 RBAC、审计日志与企业知识库集成方案
-> 3. 了解多模态内容生成平台与 Kubernetes 部署实践
-
-> **本章目标**：
-> 1. 掌握企业级 DeerFlow 的架构设计与多租户隔离
-> 2. 理解 RBAC、审计日志与企业知识库集成方案
-> 3. 了解多模态内容生成平台与 Kubernetes 部署实践
-
-## 14.1 案例背景：企业级应用需求分析
-
-基于企业级应用场景的需求分析，本章聚焦 DeerFlow 二次开发的具体实现路径。
-
-**核心需求映射：**
-
-| 企业级模块 | 二次开发重点 |
-|---------------|--------------|
-| Agent Teams | Sub-Agent 体系扩展 + 自定义 Agent 类型 |
-| Memory | JSON profile/facts 扩展 + 外部企业知识库接入 |
-| Sandbox | 企业级沙箱（审计、配额） |
-| Human-in-loop | 审批中间件 + 审计日志 |
-| Context Engineering | 企业知识注入 + 合规过滤 |
-| 多租户 | 租户隔离 + RBAC |
-
-## 14.2 整体架构设计
-
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│                      Enterprise Architecture                            │
-├──────────────────────────────────────────────────────────────────────┤
-│                                                                       │
-│  ┌──────────────────────────────────────────────────────────────┐   │
-│  │                    Frontend (Next.js)                          │   │
-│  │              Agent Chat │ Project Dashboard │ Admin           │   │
-│  └─────────────────────────────────┬────────────────────────────┘   │
-│                                    │                                   │
-│                                    ▼                                   │
-│  ┌──────────────────────────────────────────────────────────────┐   │
-│  │                    Nginx (Port 2026)                           │   │
-│  │                  统一入口 + 认证 + 限流                        │   │
-│  └──────────┬─────────────────────┬──────────────────────────────┘   │
-│             │                     │                                   │
-│             ▼                     ▼                                   │
-│  ┌─────────────────┐   ┌─────────────────────────────────────┐     │
-│  │  Gateway API    │   │        LangGraph Server              │     │
-│  │  (8001)         │   │        (2024)                        │     │
-│  │                 │   │                                       │     │
-│  │  - Auth         │   │  ┌─────────────────────────────────┐ │     │
-│  │  - RBAC         │   │  │   Enterprise Agent              │ │     │
-│  │  - Tenant Mgmt  │   │  │                                 │ │     │
-│  │  - Audit        │   │  │  - Middleware Chain (定制)      │ │     │
-│  └─────────────────┘   │  │  - Agent Teams                  │ │     │
-│                        │  │  - Skills (企业)                 │ │     │
-│                        │  └─────────────────────────────────┘ │     │
-│                        └────────────────────┬────────────────────┘     │
-│                                             │                          │
-│         ┌───────────────────────────────────┼───────────────────┐    │
-│         │                                   │                    │    │
-│         ▼                                   ▼                    ▼    │
-│  ┌─────────────┐                ┌──────────────┐      ┌──────────┐ │
-│  │  Corporate   │                │   Sandbox     │      │ Memory   │ │
-│  │  Knowledge   │                │   (K8s)      │      │ System   │ │
-│  │  Base        │                │              │      │          │ │
-│  └─────────────┘                └──────────────┘      └──────────┘ │
-│                                                                       │
-└───────────────────────────────────────────────────────────────────────┘
-```
-
-## 14.3 多租户隔离实现
-
-> **💡 最佳实践**：多租户的 `isolation_mode` 默认 `strict` 最安全，但在内部工具场景下，`relaxed` 模式配合审计日志可以在安全与效率间取得更好平衡。
-
-### 14.3.1 租户上下文
-
-```python
-# enterprise/tenant/context.py
-
-class TenantContext:
-    """
-    租户上下文 - ThreadLocal 存储
-    """
-    
-    _local = threading.local()
-    
-    @classmethod
-    def set(cls, tenant_id: str, user_id: str, role: str):
-        cls._local.tenant_id = tenant_id
-        cls._local.user_id = user_id
-        cls._local.role = role
-    
-    @classmethod
-    def get(cls) -> "TenantInfo":
-        return TenantInfo(
-            tenant_id=getattr(cls._local, 'tenant_id', None),
-            user_id=getattr(cls._local, 'user_id', None),
-            role=getattr(cls._local, 'role', None)
-        )
-    
-    @classmethod
-    def clear(cls):
-        cls._local.tenant_id = None
-        cls._local.user_id = None
-        cls._local.role = None
-```
-
-### 14.3.2 租户中间件
-
-```python
-# enterprise/tenant/middleware.py
-
-class TenantMiddleware:
-    """
-    租户隔离中间件
-    """
-    
-    async def process(self, state: ThreadState) -> MiddlewareResult:
-        # 1. 从请求中获取租户信息
-        tenant_info = TenantContext.get()
-        
-        if not tenant_info.tenant_id:
-            raise UnauthorizedError("Tenant ID required")
-        
-        # 2. 注入到 ThreadState
-        state["tenant_id"] = tenant_info.tenant_id
-        state["user_id"] = tenant_info.user_id
-        state["user_role"] = tenant_info.role
-        
-        # 3. 设置资源配额
-        quota = await self._get_quota(tenant_info)
-        state["resource_quota"] = quota
-        
-        return MiddlewareResult(should_continue=True)
-    
-    async def _get_quota(self, tenant: TenantInfo) -> ResourceQuota:
-        """获取租户资源配额"""
-        plan = await self.tenant_service.get_plan(tenant.tenant_id)
-        
-        return ResourceQuota(
-            max_concurrent_agents=plan.agent_limit,
-            max_sandbox_cpu=plan.cpu_limit,
-            max_sandbox_memory=plan.memory_limit,
-            max_storage_gb=plan.storage_limit,
-            max_api_calls_per_day=plan.api_rate_limit
-        )
-```
-
-### 14.3.3 数据隔离策略
-
-```python
-class TenantDataIsolation:
-    """
-    租户数据隔离策略
-    """
-    
-    # 每个租户独立的数据存储前缀
-    @staticmethod
-    def get_table_name(table: str, tenant_id: str) -> str:
-        """逻辑隔离：表名加租户前缀"""
-        return f"tenant_{tenant_id}_{table}"
-    
-    @staticmethod
-    def get_file_path(base: str, tenant_id: str, *parts) -> str:
-        """文件系统隔离：租户独立目录"""
-        return os.path.join(base, f"tenants/{tenant_id}", *parts)
-    
-    @staticmethod
-    def get_vector_namespace(tenant_id: str) -> str:
-        """向量存储隔离：租户独立 namespace"""
-        return f"tenant_{tenant_id}"
-```
-
-## 14.4 RBAC 权限控制
-
-### 14.4.1 权限模型
-
-```python
-# enterprise/auth/rbac.py
-
-class Role(str, Enum):
-    TENANT_ADMIN = "tenant_admin"      # 租户管理员
-    PROJECT_MANAGER = "project_manager"  # 项目经理
-    MEMBER = "member"                  # 普通成员
-    VIEWER = "viewer"                  # 只读成员
-    EXTERNAL = "external"              # 外部访客
-
-class Permission(str, Enum):
-    # Agent 操作
-    AGENT_CREATE = "agent:create"
-    AGENT_DELETE = "agent:delete"
-    AGENT_VIEW = "agent:view"
-    
-    # 项目操作
-    PROJECT_CREATE = "project:create"
-    PROJECT_MANAGE = "project:manage"
-    PROJECT_DELETE = "project:delete"
-    
-    # 审批操作
-    APPROVAL_CREATE = "approval:create"
-    APPROVAL_GRANT = "approval:grant"
-    APPROVAL_VIEW_SENSITIVE = "approval:view_sensitive"
-    
-    # 数据操作
-    DATA_READ = "data:read"
-    DATA_WRITE = "data:write"
-    DATA_DELETE = "data:delete"
-    DATA_EXPORT = "data:export"
-    
-    # 管理操作
-    USER_MANAGE = "user:manage"
-    TENANT_SETTINGS = "tenant:settings"
-
-# 角色-权限映射
-ROLE_PERMISSIONS = {
-    Role.TENANT_ADMIN: [
-        Permission.AGENT_CREATE, Permission.AGENT_DELETE, Permission.AGENT_VIEW,
-        Permission.PROJECT_CREATE, Permission.PROJECT_MANAGE, Permission.PROJECT_DELETE,
-        Permission.APPROVAL_CREATE, Permission.APPROVAL_GRANT, Permission.APPROVAL_VIEW_SENSITIVE,
-        Permission.DATA_READ, Permission.DATA_WRITE, Permission.DATA_DELETE, Permission.DATA_EXPORT,
-        Permission.USER_MANAGE, Permission.TENANT_SETTINGS,
-    ],
-    Role.PROJECT_MANAGER: [
-        Permission.AGENT_CREATE, Permission.AGENT_VIEW,
-        Permission.PROJECT_CREATE, Permission.PROJECT_MANAGE,
-        Permission.APPROVAL_CREATE, Permission.APPROVAL_GRANT,
-        Permission.DATA_READ, Permission.DATA_WRITE,
-    ],
-    Role.MEMBER: [
-        Permission.AGENT_VIEW,
-        Permission.PROJECT_MANAGE,
-        Permission.DATA_READ, Permission.DATA_WRITE,
-    ],
-    Role.VIEWER: [
-        Permission.AGENT_VIEW,
-        Permission.PROJECT_MANAGE,
-        Permission.DATA_READ,
-    ],
-    Role.EXTERNAL: [
-        Permission.AGENT_VIEW,
-        Permission.DATA_READ,
-    ],
-}
-```
-
-### 14.4.2 权限检查装饰器
-
-```python
-# enterprise/auth/decorators.py
-
-def require_permission(*permissions: Permission):
-    """
-    权限检查装饰器
-    """
-    def decorator(func):
-        @wraps(func)
-        async def wrapper(*args, **kwargs):
-            user = TenantContext.get()
-            
-            if not user:
-                raise UnauthorizedError()
-            
-            user_permissions = ROLE_PERMISSIONS.get(user.role, [])
-            
-            # 检查是否有所需权限
-            for permission in permissions:
-                if permission not in user_permissions:
-                    raise ForbiddenError(
-                        f"Permission denied: {permission}"
-                    )
-            
-            return await func(*args, **kwargs)
-        
-        return wrapper
-    return decorator
-
-# 使用示例
-@router.post("/projects/{project_id}/approve")
-@require_permission(Permission.APPROVAL_GRANT)
-async def approve_action(project_id: str, action_type: str, approver: str):
-    ...
-```
-
-## 14.5 审计日志系统
-
-### 14.5.1 审计事件定义
-
-```python
-# enterprise/audit/events.py
-
-class AuditEventType(str, Enum):
-    # 认证事件
-    AUTH_LOGIN = "auth:login"
-    AUTH_LOGOUT = "auth:logout"
-    AUTH_FAILED = "auth:failed"
-    
-    # Agent 事件
-    AGENT_CREATED = "agent:created"
-    AGENT_TASK_STARTED = "agent:task_started"
-    AGENT_TASK_COMPLETED = "agent:task_completed"
-    AGENT_ERROR = "agent:error"
-    
-    # 数据事件
-    DATA_READ = "data:read"
-    DATA_WRITTEN = "data:written"
-    DATA_DELETED = "data:deleted"
-    DATA_EXPORTED = "data:exported"
-    
-    # 审批事件
-    APPROVAL_REQUESTED = "approval:requested"
-    APPROVAL_GRANTED = "approval:granted"
-    APPROVAL_REJECTED = "approval:rejected"
-    
-    # Sandbox 事件
-    SANDBOX_ACQUIRED = "sandbox:acquired"
-    SANDBOX_RELEASED = "sandbox:released"
-    SANDBOX_COMMAND_EXECUTED = "sandbox:command_executed"
-    
-    # 合规事件
-    SENSITIVE_DATA_ACCESSED = "compliance:sensitive_data_accessed"
-    POLICY_VIOLATION = "compliance:policy_violation"
-
-@dataclass
-class AuditEvent:
-    """审计事件"""
-    event_type: AuditEventType
-    tenant_id: str
-    user_id: str
-    timestamp: datetime
-    
-    # 上下文
-    project_id: Optional[str] = None
-    agent_id: Optional[str] = None
-    
-    # 详情
-    resource_type: Optional[str] = None
-    resource_id: Optional[str] = None
-    action: Optional[str] = None
-    result: Optional[str] = None
-    
-    # 元数据
-    ip_address: Optional[str] = None
-    user_agent: Optional[str] = None
-    request_id: Optional[str] = None
-    
-    # 防篡改
-    signature: Optional[str] = None
-```
-
-### 14.5.2 审计日志存储
-
-```python
-# enterprise/audit/storage.py
-
-class AuditLogStorage:
-    """
-    审计日志存储 - 只追加，防篡改
-    """
-    
-    def __init__(self, storage_backend: StorageBackend):
-        self.storage = storage_backend
-    
-    async def append(self, event: AuditEvent):
-        """追加审计事件"""
-        # 生成签名
-        event.signature = self._sign(event)
-        
-        # 序列化为 JSONL
-        line = json.dumps(asdict(event), default=str)
-        
-        # 写入追加存储
-        await self.storage.append(f"audit/{event.tenant_id}", line)
-    
-    def _sign(self, event: AuditEvent) -> str:
-        """防篡改签名"""
-        content = json.dumps(
-            asdict(event),
-            sort_keys=True,
-            exclude={"signature"}
-        )
-        return hmac.new(
-            self.secret_key,
-            content.encode(),
-            hashlib.sha256
-        ).hexdigest()
-    
-    async def verify(self, tenant_id: str) -> bool:
-        """验证审计日志完整性"""
-        async for line in self.storage.read(f"audit/{tenant_id}"):
-            event = json.loads(line)
-            
-            if not self._verify_signature(event):
-                return False
-        
-        return True
-    
-    def _verify_signature(self, event: dict) -> bool:
-        """验证单个事件签名"""
-        stored_sig = event.pop("signature", None)
-        if not stored_sig:
-            return False
-        
-        computed_sig = self._sign_from_dict(event)
-        return hmac.compare_digest(stored_sig, computed_sig)
-```
-
-### 14.5.3 审计中间件
-
-```python
-# enterprise/audit/middleware.py
-
-class AuditMiddleware:
-    """
-    审计中间件 - 自动记录关键操作
-    """
-    
-    async def process(
-        self,
-        state: ThreadState,
-        event_type: AuditEventType
-    ) -> MiddlewareResult:
-        """记录审计事件"""
-        tenant = TenantContext.get()
-        
-        event = AuditEvent(
-            event_type=event_type,
-            tenant_id=tenant.tenant_id,
-            user_id=tenant.user_id,
-            timestamp=datetime.now(),
-            project_id=state.get("project_id"),
-            agent_id=state.get("agent_id"),
-            ip_address=get_client_ip(),
-            user_agent=get_user_agent(),
-            request_id=get_request_id()
-        )
-        
-        # 异步写入，不阻塞主流程
-        asyncio.create_task(self.audit_storage.append(event))
-        
-        return MiddlewareResult(should_continue=True)
-```
-
-## 14.6 企业知识库集成
-
-### 14.6.1 知识库客户端
-
-```python
-# enterprise/knowledge/base.py
-
-class CorporateKnowledgeBase(ABC):
-    """
-    企业知识库抽象接口
-    """
-    
-    @abstractmethod
-    async def search(
-        self,
-        query: str,
-        filters: KnowledgeFilters,
-        top_k: int
-    ) -> List[KnowledgeEntry]:
-        pass
-    
-    @abstractmethod
-    async def get_document(self, doc_id: str) -> Document:
-        pass
-    
-    @abstractmethod
-    async def list_categories(self) -> List[str]:
-        pass
-
-
-class KnowledgeEntry(BaseModel):
-    id: str
-    title: str
-    content: str
-    source: str
-    category: str
-    department: Optional[str]
-    sensitivity: SensitivityLevel
-    created_at: datetime
-    updated_at: datetime
-    metadata: Dict[str, Any]
-
-
-class KnowledgeFilters(BaseModel):
-    categories: Optional[List[str]] = None
-    departments: Optional[List[str]] = None
-    sensitivity: Optional[List[SensitivityLevel]] = None
-    date_from: Optional[datetime] = None
-    date_to: Optional[datetime] = None
-    project_id: Optional[str] = None
-```
-
-### 14.6.2 知识检索中间件
-
-```python
-# enterprise/knowledge/middleware.py
-
-class KnowledgeRetrievalMiddleware:
-    """
-    企业知识检索中间件
-    """
-    
-    def __init__(
-        self,
-        knowledge_base: CorporateKnowledgeBase,
-        retriever: HybridRetriever
-    ):
-        self.kb = knowledge_base
-        self.retriever = retriever
-    
-    async def process(self, state: ThreadState) -> MiddlewareResult:
-        tenant = TenantContext.get()
-        
-        # 1. 提取查询
-        query = self._extract_query(state)
-        if not query:
-            return MiddlewareResult(should_continue=True)
-        
-        # 2. 构建过滤器（基于租户权限）
-        filters = KnowledgeFilters(
-            departments=[tenant.department] if tenant.department else None,
-            sensitivity=[SensitivityLevel.PUBLIC, SensitivityLevel.INTERNAL],
-            project_id=state.get("project_id")
-        )
-        
-        # 3. 检索知识
-        results = await self.kb.search(query, filters, top_k=10)
-        
-        # 4. 注入上下文
-        if results:
-            context = self._build_context(results)
-            state["knowledge_context"] = context
-        
-        return MiddlewareResult(should_continue=True)
-    
-    def _build_context(self, entries: List[KnowledgeEntry]) -> str:
-        parts = ["## 企业知识库参考\n"]
-        
-        for entry in entries[:5]:
-            parts.append(f"""
-### {entry.title}
-**来源**: {entry.source}
-**分类**: {entry.category}
-
-{entry.content}
+> 1. 建立清晰的企业级能力矩阵，准确区分 DeerFlow `2.3.0-dev` **原生内置（Built-in）**安全与持久化底座与**自定义二次开发（Custom Extension）**扩展点
+> 2. 深入理解统一单进程 Gateway 架构（Port 8001）、原生认证体系（本地登录限流/JWT Cookie/OIDC SSO/Scoped PAT）、可插拔授权（`AuthorizationProvider` 与两层 `RbacAuthorizationProvider`）、统一 SQL 持久化与 DeerMem 分片 Markdown 记忆
+> 3. 掌握面向企业场景的规范扩展方式：自定义 OPA/企业目录 `AuthorizationProvider`、外部企业知识库（RAG）、飞书审批卡片与多模态品牌合规扩展，以及统一 Gateway 的 Kubernetes 生产部署
 
 ---
-""")
-        
-        return "\n".join(parts)
+
+## 14.1 企业级能力矩阵：Built-in 原生底座 vs. Custom Extension 扩展点
+
+在规划企业级 DeerFlow 平台时，最常见的架构误区是把上游已经原生提供的认证、RBAC、持久化和审批能力重新造一遍。下表将典型企业需求映射到 `bytedance/deer-flow`（`main` / `2.3.0-dev`）的真实原生子系统或推荐扩展点：
+
+| 企业级能力 | 归属 | 对应上游模块 / 扩展点 | 说明 |
+|------------|------|-----------------------|------|
+| **统一服务架构** | **Built-in 原生** | 单进程 FastAPI Gateway（Port `8001`）内嵌 LangGraph 运行时 | 不再需要独立 Port `2024` 的 LangGraph Server |
+| **本地登录与暴力破解防护** | **Built-in 原生** | `backend/app/gateway/auth/local_provider.py`、`login_throttle.py` | 邮箱密码登录 + 基于共享数据库的跨副本 IP 登录限流 |
+| **浏览器会话与令牌失效** | **Built-in 原生** | `backend/app/gateway/auth/jwt.py`、`session_cookie.py` | HS256 JWT Cookie、`token_version`（`ver`）即时吊销、`SessionCookiePolicy` |
+| **企业单点登录（OIDC SSO）** | **Built-in 原生** | `backend/app/gateway/auth/oidc.py`、`deerflow/config/auth_config.py` | 厂商无关 OIDC Discovery、PKCE S256、JWKS 缓存与 `PyJWK` 验签、邮箱域名/管理员自动配置 |
+| **自动化 / CI 访问令牌** | **Built-in 原生** | `backend/app/gateway/auth/pat.py` | `dfp_` 前缀 32 字节 CSPRNG PAT、仅存 SHA-256 摘要、路由默认拒绝（default-deny） |
+| **资源级 RBAC 与两层防御** | **Built-in 原生** | `backend/packages/harness/deerflow/authz/provider.py`、`rbac.py`、`adapter.py` | `AuthorizationProvider` 协议 + `RbacAuthorizationProvider`（装配期过滤 + 运行期 `GuardrailAuthorizationAdapter`） |
+| **工具级人工审批（HITL）** | **Built-in 原生** | `backend/packages/harness/deerflow/approvals/`、`app/gateway/tool_approvals.py` | `ask`/`auto`/`full` 模式、SQL CAS 持久化与 `/api/threads/{thread_id}/tool-approvals*`（详见第十三章） |
+| **统一 SQL 持久化** | **Built-in 原生** | `backend/packages/harness/deerflow/persistence/` | SQLite（WAL 单文件）与 PostgreSQL 统一存储，29 个业务域子包、71 个 Alembic 迁移 |
+| **用户与 Agent 长期记忆** | **Built-in 原生** | `backend/packages/harness/deerflow/agents/memory/backends/deermem/` | DeerMem 分片 Markdown 事实存储 + `memory.json` 共享摘要与双版本号事务 |
+| **OPA / 企业租户目录策略引擎** | **Custom Extension** | 实现 `deerflow.authz.provider.AuthorizationProvider` 并配置 `authorization.provider.use` | 将企业外部策略中心或组织架构属性接入 DeerFlow 两层授权管线 |
+| **外部企业知识库（RAG）** | **Custom Extension** | 自定义 MCP Server 或 LangChain Tool（独立于内置 DeerMem） | 对接 Milvus / Elasticsearch / Confluence / 飞书文档并按 `Principal` 权限过滤 |
+| **飞书审批卡片与品牌合规发布** | **Custom Extension** | 对接 `/api/threads/{thread_id}/tool-approvals*` 与自定义 Skill/后处理钩子 | 企业 IM 通知桥接与 PPT/视频品牌规范后处理 |
+| **Kubernetes 高可用部署** | **Custom Extension** | K8s `Deployment` / `HPA` / `Service`（围绕单进程 Gateway `8001`） | 结合 PostgreSQL、Redis StreamBridge 与 Sandbox Provisioner 弹性伸缩 |
+
+---
+
+# 第一部分：DeerFlow 原生企业级底座（Built-in Enterprise Foundations）
+
+本部分所有路径、类名、配置项与迁移数量均基于上游 `bytedance/deer-flow`（`main` / `2.3.0-dev`）源码核验。
+
+## 14.2 统一单进程 Gateway 架构（Port 8001）
+
+在早期双服务形态中，Gateway（`8001`）需要通过 HTTP 代理将对话请求转发给独立的 LangGraph Server（`2024`）。在 DeerFlow `2.3.0-dev` 中，运行时已重构为**统一单进程 Gateway 架构（Port `8001`）**：FastAPI Gateway 进程内直接托管 LangGraph 编译图、中间件链、流式事件桥接与审批运行时，大幅降低了认证透传复杂度与跨进程序列化开销。
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                DeerFlow 2.3.0-dev Unified Gateway Architecture               │
+├──────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│  ┌────────────────────────────────────────────────────────────────────────┐  │
+│  │                    Frontend (Next.js)                                  │  │
+│  │        Agent Chat  │  Projects  │  Tool Approvals  │  Admin UI         │  │
+│  └───────────────────────────────────┬────────────────────────────────────┘  │
+│                                      │                                       │
+│                                      ▼                                       │
+│  ┌────────────────────────────────────────────────────────────────────────┐  │
+│  │                Nginx / Kubernetes Ingress (Port 2026)                  │  │
+│  │                     TLS 终止 · 反向代理 · 边缘限流                        │  │
+│  └───────────────────────────────────┬────────────────────────────────────┘  │
+│                                      │                                       │
+│                                      ▼                                       │
+│  ┌────────────────────────────────────────────────────────────────────────┐  │
+│  │              Unified Gateway Process (FastAPI, Port 8001)              │  │
+│  │                                                                        │  │
+│  │  ┌──────────────────────┐   ┌───────────────────────────────────────┐  │  │
+│  │  │  app/gateway/auth/   │   │  Embedded LangGraph Runtime           │  │  │
+│  │  │  - Local + Throttle  │   │  - Layer 1 Authz (filter_resources)   │  │  │
+│  │  │  - JWT Cookie        │──►│  - Layer 2 GuardrailAuthorization     │  │  │
+│  │  │  - OIDC SSO (JWKS)   │   │  - ToolApprovalMiddleware (HITL)      │  │  │
+│  │  │  - Scoped dfp_ PATs  │   │  - Subagents & MCP Tools              │  │  │
+│  │  └──────────────────────┘   └───────────────────────────────────────┘  │  │
+│  └────────────┬──────────────────────┬───────────────────────┬────────────┘  │
+│               │                      │                       │               │
+│               ▼                      ▼                       ▼               │
+│  ┌────────────────────┐   ┌────────────────────┐   ┌────────────────────┐    │
+│  │ Unified SQL Store  │   │ DeerMem Storage    │   │ Sandbox Provisioner│    │
+│  │ SQLite / PostgreSQL│   │ Sharded Markdown   │   │ & Redis Stream     │    │
+│  │ (71 Migrations)    │   │ + memory.json      │   │ Bridge (Multi-Pod) │    │
+│  └────────────────────┘   └────────────────────┘   └────────────────────┘    │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## 14.7 Human-in-the-Loop 审批实现
+多副本水平扩展时，只需将 `database.backend` 设为 `postgres`、启用共享 `login_throttle` 表与 Redis `StreamBridge` / `checkpoint_cache`，多个无状态 Gateway Pod（`8001`）即可直接共享用户会话、锁租约、流式事件与工具审批状态。
 
-### 14.7.1 审批规则引擎
+## 14.3 原生身份认证体系（`backend/app/gateway/auth/`）
+
+> 源码位置：`backend/app/gateway/auth/`（17 个 Python 模块 + `repositories/`）与 `backend/packages/harness/deerflow/config/auth_config.py`
+
+DeerFlow 内置了完整的身份认证层，涵盖四种企业高频认证能力：
+
+### 14.3.1 本地密码登录与数据库级登录限流
+
+- `local_provider.py` 与 `password.py` 提供本地邮箱密码注册与登录（可通过 `auth.local.allow_registration: false` 关闭自助注册，仅允许 SSO 开通账号）。
+- `login_throttle.py` 中的 `resolve_login_throttle_store()` 根据 `auth.local.throttle_storage`（`auto` / `db` / `memory`）与 `database.backend` 选择限流后端：
+  - 当配置了 `sqlite` 或 `postgres` 时，`auto` 自动解析为 `SqlLoginThrottleStore`，通过共享 `login_throttle` 表在所有 Gateway 副本间统一执行每 IP 失败次数封禁（`max_login_attempts`，默认 `5`，最小为 `2`）。
+  - 若显式配置 `throttle_storage: db` 但数据库引擎未就绪，进程启动期会直接 `SystemExit` 拒绝带病启动，防止多副本退化为各自独立的内存计数器。
+
+### 14.3.2 JWT 会话 Cookie 与即时失效
+
+- `jwt.py` 定义 `TokenPayload(sub, exp, iat, ver)` 与 `create_access_token()` / `decode_token()`（HS256）。其中 `ver` 字段对应数据库中的 `User.token_version`：当管理员重置密码、禁用账号或强制下线时递增 `token_version`，所有旧 JWT 立即失效。
+- `session_cookie.py` 通过 `resolve_session_cookie_policy()` 统一管理 `access_token` Cookie 的 `Secure` 标志与持久期，避免非 HTTPS 公网环境下意外签发持久化不安全 Cookie。
+
+### 14.3.3 厂商无关 OIDC SSO（Discovery + PKCE + JWKS）
+
+`oidc.py` 中的 `OIDCService` 实现了标准 OpenID Connect 认证流程，可直接对接 Keycloak、Okta、Azure AD（Entra ID）、Google Workspace 或企业自建 IdP：
 
 ```python
-# enterprise/approval/engine.py
-
-class ApprovalRuleEngine:
-    """
-    审批规则引擎
-    """
-    
-    def __init__(self, rules: List[ApprovalRule]):
-        self.rules = rules
-    
-    async def check_requires_approval(
-        self,
-        action: AgentAction,
-        context: ActionContext
-    ) -> ApprovalRequirement:
-        """
-        检查动作是否需要审批
-        """
-        for rule in self.rules:
-            if await rule.matches(action, context):
-                return ApprovalRequirement(
-                    required=True,
-                    rule=rule,
-                    approvers=await rule.get_approvers(action, context),
-                    urgency=rule.get_urgency(action, context)
-                )
-        
-        return ApprovalRequirement(required=False)
-    
-    async def execute_approval_flow(
-        self,
-        action: AgentAction,
-        requirement: ApprovalRequirement
-    ) -> ApprovalResult:
-        """
-        执行审批流程
-        """
-        # 1. 创建审批请求
-        approval = await self.approval_store.create(
-            action=action,
-            approvers=requirement.approvers,
-            urgency=requirement.urgency
-        )
-        
-        # 2. 通知审批人
-        await self.notifier.notify(approval)
-        
-        # 3. 暂停 Agent，等待审批
-        return ApprovalResult(
-            status=ApprovalStatus.PENDING,
-            approval_id=approval.id
-        )
+# 来源：bytedance/deer-flow/backend/app/gateway/auth/oidc.py（核心结构节选）
+OIDC_DISCOVERY_PATH = "/.well-known/openid-configuration"
+METADATA_CACHE_TTL = 300  # 5 minutes
+JWKS_CACHE_TTL = 300
 
 
-class ActionContext(BaseModel):
-    tenant_id: str
-    user_id: str
-    project_id: Optional[str]
-    role: Role
-    sandbox_id: Optional[str]
+@dataclass(frozen=True)
+class OIDCMetadata:
+    issuer: str
+    authorization_endpoint: str
+    token_endpoint: str
+    userinfo_endpoint: str | None
+    jwks_uri: str
 
 
-# 内置审批规则
-class FinancialApprovalRule(ApprovalRule):
-    """财务操作审批规则"""
-    
-    async def matches(self, action: AgentAction, ctx: ActionContext) -> bool:
-        return (
-            action.type == "financial_operation" and
-            action.amount >= ctx.approval_threshold
-        )
-    
-    async def get_approvers(self, action, ctx) -> List[User]:
-        if action.amount >= 100000:
-            return await self.user_service.get_directors()
-        else:
-            return await self.user_service.get_managers()
-
-
-class SensitiveDataApprovalRule(ApprovalRule):
-    """敏感数据访问审批规则"""
-    
-    async def matches(self, action: AgentAction, ctx: ActionContext) -> bool:
-        return (
-            action.type == "data_access" and
-            action.data_sensitivity == SensitivityLevel.CONFIDENTIAL
-        )
+@dataclass(frozen=True)
+class OIDCIdentity:
+    provider: str
+    subject: str
+    email: str
+    email_verified: bool
+    name: str | None
+    claims: dict[str, Any]
 ```
 
-### 14.7.2 飞书审批卡片
+关键安全特性包括：
+- 按 `issuer` 缓存 `/.well-known/openid-configuration` 元数据与 JWKS（默认 TTL 300 秒），遇到 `kid` 未命中时支持 `force_refresh=True` 刷新公钥集，使用 `jwt.PyJWK` 验签。
+- 默认开启 PKCE S256（`pkce_enabled: true`）与 `nonce` 校验（`nonce_enabled: true`）。
+- 支持企业账号准入策略（`OIDCProviderConfig`）：`auto_create_users`、`require_verified_email`、`allowed_email_domains` 与 `admin_emails` 首次登录自动授管理员角色。
+
+### 14.3.4 作用域受限的 Personal Access Token（`dfp_` PAT）
+
+`pat.py` 为 CI/CD、定时脚本和外部系统集成提供编程式凭证，遵循**最小权限 + 默认拒绝（Default-Deny）**原则：
+
+- **格式与存储**：令牌格式为 `dfp_` + base62(32 字节 CSPRNG 随机数)，仅在创建响应中展示一次，数据库仅保存 **SHA-256 摘要**；校验时按摘要索引查询并做常量时间比对，失败统一返回泛化 401。
+- **权限收窄**：`PAT_ALLOWED_SCOPES` 包含 `threads:*`、`runs:*`、`projects:*`、`agents:read|write`、`schedules:read|write`、`subagents:read|write`，PAT 只能收窄其所属用户的权限，绝不能放大权限。
+- **默认拒绝路由表（`_PAT_ROUTE_RULES`）**：即使用户拥有全量权限，PAT 也只能访问 `_PAT_ROUTE_RULES` 显式放行的路径与方法。诸如 `/api/memory/*`、凭据切换以及**工具审批提交端点（`tool-approvals`）**均对 PAT 默认拒绝。
+
+## 14.4 可插拔资源授权与内置 RBAC（`backend/packages/harness/deerflow/authz/`）
+
+> 源码位置：
+> - `backend/packages/harness/deerflow/config/authorization_config.py`
+> - `backend/packages/harness/deerflow/authz/provider.py`
+> - `backend/packages/harness/deerflow/authz/rbac.py`
+> - `backend/packages/harness/deerflow/authz/adapter.py`
+
+DeerFlow 并没有把 RBAC 硬编码在路由装饰器中，而是抽象出与 `GuardrailProvider` 平行的可插拔协议 `AuthorizationProvider`，通过**同一份策略实现两层纵深防御（Two-Layer Defense-in-Depth）**：
+
+1. **Layer 1 · 装配期可见性过滤（`filter_resources()`）**：在将工具、模型或 Skill 绑定给 Agent 之前，直接剔除当前 `Principal` 无权访问的候选项，使模型根本看不到禁用工具，`tool_search` 也无法将其召回（Fail-Closed）。
+2. **Layer 2 · 运行期执行拦截（`GuardrailAuthorizationAdapter`）**：将 `AuthorizationProvider` 适配为 `GuardrailProvider` 协议，复用 `GuardrailMiddleware` 在工具调用执行前做动态参数与身份复核（每次请求通过 `build_principal_from_context()` 重新构造 `Principal`，不缓存过期身份）。
 
 ```python
-# enterprise/approval/feishu.py
+# 来源：bytedance/deer-flow/backend/packages/harness/deerflow/authz/provider.py
+@dataclass
+class Principal:
+    user_id: str | None = None
+    role: str | None = None
+    oauth_provider: str | None = None
+    oauth_id: str | None = None
+    channel_user_id: str | None = None
+    is_internal: bool = False
+    attributes: dict[str, Any] = field(default_factory=dict)
 
-class FeishuApprovalNotifier:
-    """
-    飞书审批通知
-    """
-    
-    def __init__(self, feishu_client: FeishuClient):
-        self.client = feishu_client
-    
-    async def notify(self, approval: Approval):
-        """发送飞书审批卡片"""
-        for approver in approval.approvers:
-            card = self._build_approval_card(approval)
-            
-            await self.client.send_interactive_card(
-                open_id=approver.feishu_open_id,
-                card=card
-            )
-    
-    def _build_approval_card(self, approval: Approval) -> dict:
-        """构建审批卡片"""
-        return {
-            "msg_type": "interactive",
-            "card": {
-                "header": {
-                    "title": {
-                        "tag": "plain_text",
-                        "content": f"🔔 待审批: {approval.action.title}"
-                    },
-                    "template": "orange" if approval.urgency == "urgent" else "blue"
-                },
-                "elements": [
-                    {
-                        "tag": "div",
-                        "text": {
-                            "tag": "lark_md",
-                            "content": self._format_action_details(approval)
-                        }
-                    },
-                    {
-                        "tag": "hr"
-                    },
-                    {
-                        "tag": "note",
-                        "elements": [
-                            {
-                                "tag": "plain_text",
-                                "content": f"申请人: {approval.applicant.name}"
-                            },
-                            {
-                                "tag": "plain_text",
-                                "content": f"截止: {approval.deadline.strftime('%Y-%m-%d %H:%M')}"
-                            }
-                        ]
-                    },
-                    {
-                        "tag": "action",
-                        "actions": [
-                            {
-                                "tag": "button",
-                                "text": {"tag": "plain_text", "content": "✅ 批准"},
-                                "type": "primary",
-                                "value": {
-                                    "approval_id": approval.id,
-                                    "action": "approve"
-                                }
-                            },
-                            {
-                                "tag": "button",
-                                "text": {"tag": "plain_text", "content": "❌ 拒绝"},
-                                "type": "danger",
-                                "value": {
-                                    "approval_id": approval.id,
-                                    "action": "reject"
-                                }
-                            }
-                        ]
-                    }
-                ]
-            }
-        }
-```
-
-## 14.8 项目级长程任务管理
-
-### 14.8.1 项目状态机
-
-```python
-# enterprise/project/state_machine.py
-
-class ProjectState(str, Enum):
-    PLANNING = "planning"
-    ACTIVE = "active"
-    PAUSED = "paused"
-    PENDING_APPROVAL = "pending_approval"
-    COMPLETED = "completed"
-    ARCHIVED = "archived"
-
-
-class ProjectStateMachine:
-    """
-    项目状态机
-    """
-    
-    def __init__(self):
-        self.transitions = {
-            ProjectState.PLANNING: [ProjectState.ACTIVE],
-            ProjectState.ACTIVE: [
-                ProjectState.PAUSED,
-                ProjectState.PENDING_APPROVAL,
-                ProjectState.COMPLETED
-            ],
-            ProjectState.PAUSED: [ProjectState.ACTIVE],
-            ProjectState.PENDING_APPROVAL: [
-                ProjectState.ACTIVE,
-                ProjectState.PAUSED
-            ],
-            ProjectState.COMPLETED: [ProjectState.ARCHIVED],
-        }
-    
-    def can_transition(self, from_state: ProjectState, to_state: ProjectState) -> bool:
-        return to_state in self.transitions.get(from_state, [])
-    
-    async def transition(
-        self,
-        project: Project,
-        to_state: ProjectState,
-        user: User,
-        reason: str = None
-    ) -> Project:
-        """执行状态转换"""
-        if not self.can_transition(project.state, to_state):
-            raise InvalidTransitionError(
-                f"Cannot transition from {project.state} to {to_state}"
-            )
-        
-        # 记录转换
-        await self.audit_log.log(
-            event_type=AuditEventType.PROJECT_STATE_CHANGED,
-            resource_id=project.id,
-            action=f"{project.state} -> {to_state}",
-            reason=reason,
-            user_id=user.id
-        )
-        
-        # 更新状态
-        project.state = to_state
-        project.updated_at = datetime.now()
-        project.state_history.append(StateTransition(
-            from_state=project.previous_state,
-            to_state=to_state,
-            changed_by=user.id,
-            reason=reason,
-            timestamp=datetime.now()
-        ))
-        
-        await self.project_store.save(project)
-        
-        # 触发后续逻辑
-        await self._on_transition(project, to_state)
-        
-        return project
-```
-
-### 14.8.2 多 Agent 任务分解
-
-```python
-# enterprise/project/task_decomposition.py
-
-class TaskDecomposer:
-    """
-    任务分解器 - LLM 驱动
-    """
-    
-    def __init__(self, llm: ChatModel):
-        self.llm = llm
-    
-    async def decompose(
-        self,
-        goal: str,
-        project: Project,
-        available_agents: List[AgentType]
-    ) -> List[SubTask]:
-        """
-        将项目目标分解为可执行的子任务
-        """
-        prompt = f"""
-        项目: {project.name}
-        目标: {goal}
-        
-        可用的 Agent 类型:
-        {', '.join([a.name for a in available_agents])}
-        
-        请将目标分解为具体的子任务，每个子任务应该：
-        1. 有明确的交付物
-        2. 可由单个 Agent 完成
-        3. 有清晰的验收标准
-        
-        返回 JSON 格式:
-        {{
-            "tasks": [
-                {{
-                    "title": "任务标题",
-                    "description": "任务描述",
-                    "agent_type": "需要的 Agent 类型",
-                    "dependencies": ["前置任务ID"],
-                    "estimated_duration": "预计时长",
-                    "checkpoints": ["检查点1", "检查点2"]
-                }}
-            ]
-        }}
-        """
-        
-        response = await self.llm.ainvoke([
-            HumanMessage(content=prompt)
-        ])
-        
-        # 解析响应
-        result = json.loads(response.content)
-        tasks = [SubTask(**t) for t in result["tasks"]]
-        
-        # 设置依赖关系
-        for i, task in enumerate(tasks):
-            task.index = i
-            task.project_id = project.id
-        
-        return tasks
-```
-
-## 14.9 多模态内容生成平台
-
-企业级应用中，内容生成不再是单一的文本输出。DeerFlow 的多模态输出能力使企业能够自动化生成 PPT、培训视频、数据看板、播客等内容，大幅提升内部沟通效率和外部营销能力。
-
-### 14.9.1 平台架构
-
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│                Enterprise Multimodal Content Platform                 │
-├──────────────────────────────────────────────────────────────────────┤
-│                                                                       │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  │
-│  │   内容源    │  │  AI 处理层  │  │  输出格式   │  │  分发渠道   │  │
-│  ├─────────────┤  ├─────────────┤  ├─────────────┤  ├─────────────┤  │
-│  │ • 文档      │  │ • 语义理解  │  │ • PPT      │  │ • 企业微信  │  │
-│  │ • 数据库    │  │ • 内容规划  │  │ • 视频     │  │ • 飞书      │  │
-│  │ • API       │  │ • 生成编排  │  │ • 播客     │  │ • 邮件      │  │
-│  │ • 人工输入  │  │ • 质量审核  │  │ • 看板     │  │ • 内网门户  │  │
-│  │ • 会议记录  │  │             │  │ • 信息图   │  │ • 知识库    │  │
-│  └─────────────┘  └─────────────┘  └─────────────┘  └─────────────┘  │
-│                                                                       │
-│  ┌──────────────────────────────────────────────────────────────┐   │
-│  │                    企业级特性层                                │   │
-│  │  • 模板管理（品牌规范）  • 审批工作流  • 版本控制  • 版权管理  │   │
-│  └──────────────────────────────────────────────────────────────┘   │
-│                                                                       │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-### 14.9.2 典型应用场景
-
-| 场景 | 输入 | 输出 | 价值 |
-|------|------|------|------|
-| **季度汇报** | 财务数据 + 项目总结 | PPT（品牌模板） | 节省 2-3 天制作时间 |
-| **新员工培训** | 产品文档 + 流程说明 | 视频课程 | 标准化培训内容 |
-| **技术播客** | 技术博客文章 | 音频播客 | 扩大内容受众 |
-| **项目进度** | 任务数据（Jira/飞书） | 可视化看板 | 实时同步团队状态 |
-| **营销物料** | 产品卖点 + 视觉素材 | 宣传视频 | 快速响应市场活动 |
-
-### 14.9.3 品牌合规控制
-
-企业级多模态输出必须遵循品牌规范：
-
-```python
-# enterprise/multimodal/brand_controller.py
 
 @dataclass
-class BrandGuidelines:
-    """品牌规范"""
-    
-    primary_color: str = "#1E3A5F"
-    secondary_color: str = "#4A90E2"
-    font_family: str = "PingFang SC, Microsoft YaHei"
-    logo_url: str = "https://cdn.company.com/logo.png"
-    watermark: str = "CONFIDENTIAL"
-    
-    # PPT 模板
-    ppt_template: str = "templates/enterprise_ppt.pptx"
-    
-    # 视频片头片尾
-    video_intro: str = "assets/intro.mp4"
-    video_outro: str = "assets/outro.mp4"
+class AuthzRequest:
+    principal: Principal
+    resource: str   # "tool" | "model" | "skill" | "sandbox" | "mcp_server" | "route" | ...
+    action: str     # "call" | "list" | "use" | "activate" | "execute" | "read" | "write"
+    target: str
+    context: dict[str, Any] = field(default_factory=dict)
 
-class BrandController:
-    """品牌控制器 — 确保所有输出符合企业规范"""
-    
-    def __init__(self, guidelines: BrandGuidelines):
-        self.guidelines = guidelines
-    
-    def apply_to_ppt(self, ppt_path: str) -> str:
-        """应用品牌规范到 PPT"""
-        from pptx import Presentation
-        
-        prs = Presentation(ppt_path)
-        
-        # 应用主题色
-        for slide in prs.slides:
-            for shape in slide.shapes:
-                if shape.has_text_frame:
-                    for paragraph in shape.text_frame.paragraphs:
-                        paragraph.font.color.rgb = RgbColor.from_string(
-                            self.guidelines.primary_color
-                        )
-        
-        # 添加 Logo
-        for slide in prs.slides:
-            left = Inches(9.5)
-            top = Inches(0.2)
-            slide.shapes.add_picture(
-                self.guidelines.logo_url,
-                left, top,
-                width=Inches(0.8)
-            )
-        
-        # 保存
-        output_path = ppt_path.replace(".pptx", "_branded.pptx")
-        prs.save(output_path)
-        return output_path
-    
-    def apply_to_video(self, video_path: str) -> str:
-        """应用品牌规范到视频"""
-        from moviepy.editor import (
-            VideoFileClip, concatenate_videoclips
-        )
-        
-        # 添加片头片尾
-        intro = VideoFileClip(self.guidelines.video_intro)
-        main = VideoFileClip(video_path)
-        outro = VideoFileClip(self.guidelines.video_outro)
-        
-        final = concatenate_videoclips([intro, main, outro])
-        
-        output_path = video_path.replace(".mp4", "_branded.mp4")
-        final.write_videofile(output_path)
-        return output_path
+
+@runtime_checkable
+class AuthorizationProvider(Protocol):
+    name: str
+
+    def authorize(self, request: AuthzRequest) -> AuthzDecision: ...
+    async def aauthorize(self, request: AuthzRequest) -> AuthzDecision: ...
+    def filter_resources(
+        self,
+        principal: Principal,
+        resource_type: str,
+        candidates: list[str],
+    ) -> list[str]: ...
 ```
 
-### 14.9.4 审批工作流
-
-多模态内容发布前需要审批：
-
-```python
-# enterprise/multimodal/approval_workflow.py
-
-class ContentApprovalWorkflow:
-    """内容审批工作流"""
-    
-    def __init__(self):
-        self.stages = [
-            "auto_review",      # 自动合规检查
-            "department_lead",  # 部门负责人
-            "brand_team",       # 品牌团队
-            "legal_review",     # 法务审核（敏感内容）
-            "final_publish"     # 发布
-        ]
-    
-    async def submit_for_approval(
-        self,
-        content: MultimodalOutput,
-        submitter: User,
-        department: str
-    ) -> str:
-        """提交内容审批"""
-        
-        # 1. 自动检查
-        auto_result = await self._auto_review(content)
-        if not auto_result.passed:
-            return f"REJECTED: {auto_result.reason}"
-        
-        # 2. 创建审批工单
-        ticket = ApprovalTicket(
-            content_id=content.file_path,
-            submitter=submitter.id,
-            department=department,
-            stages=self.stages,
-            current_stage="department_lead"
-        )
-        
-        # 3. 通知部门负责人
-        await self._notify_approver(
-            ticket,
-            role="department_lead",
-            department=department
-        )
-        
-        return ticket.id
-    
-    async def _auto_review(self, content: MultimodalOutput) -> ReviewResult:
-        """自动合规审查"""
-        
-        checks = []
-        
-        # 检查敏感词
-        if content.type in ["ppt", "video", "podcast"]:
-            text_content = await self._extract_text(content)
-            sensitive_words = self._check_sensitive_words(text_content)
-            checks.append(len(sensitive_words) == 0)
-        
-        # 检查品牌元素
-        if content.type == "ppt":
-            has_brand_elements = self._check_brand_elements(content.file_path)
-            checks.append(has_brand_elements)
-        
-        # 检查文件大小
-        checks.append(content.size_bytes < 100 * 1024 * 1024)  # 100MB
-        
-        return ReviewResult(
-            passed=all(checks),
-            reason="Auto review passed" if all(checks) else "Failed auto checks"
-        )
-```
-
-### 14.9.5 与现有系统的集成
-
-```python
-# enterprise/multimodal/integrations.py
-
-class EnterpriseIntegrationHub:
-    """企业集成中心"""
-    
-    async def sync_to_feishu(
-        self,
-        content: MultimodalOutput,
-        chat_id: str
-    ):
-        """同步内容到飞书群"""
-        # 使用飞书机器人 API 发送文件
-        pass
-    
-    async def sync_to_wecom(
-        self,
-        content: MultimodalOutput,
-        room_id: str
-    ):
-        """同步内容到企业微信群"""
-        # 使用企业微信 API 发送文件
-        pass
-    
-    async def publish_to_knowledge_base(
-        self,
-        content: MultimodalOutput,
-        category: str
-    ):
-        """发布到企业知识库"""
-        # 上传到内部 Wiki/Confluence/飞书文档
-        pass
-    
-    async def send_email_digest(
-        self,
-        contents: list[MultimodalOutput],
-        recipients: list[str]
-    ):
-        """发送邮件摘要"""
-        # 生成邮件，附带内容链接
-        pass
-```
-
-### 14.9.6 成本与配额管理
-
-企业级多模态生成涉及 API 调用成本，需要配额管理：
-
-```python
-# enterprise/multimodal/quota_manager.py
-
-@dataclass
-class ModelCost:
-    """模型成本配置"""
-    
-    model: str
-    input_price_per_1k: float   # 美元
-    output_price_per_1k: float  # 美元
-    image_price_per_image: float
-    audio_price_per_minute: float
-
-class QuotaManager:
-    """配额管理器"""
-    
-    COST_TABLE = {
-        "dall-e-3": ModelCost("dall-e-3", 0, 0, 0.04, 0),
-        "gpt-4o": ModelCost("gpt-4o", 0.005, 0.015, 0, 0),
-        "tts-1": ModelCost("tts-1", 0, 0, 0, 0.015),
-    }
-    
-    def __init__(self, department_budgets: dict):
-        self.budgets = department_budgets
-        self.usage = defaultdict(lambda: defaultdict(float))
-    
-    def check_quota(
-        self,
-        department: str,
-        model: str,
-        estimated_cost: float
-    ) -> bool:
-        """检查配额是否充足"""
-        
-        budget = self.budgets.get(department, 1000.0)  # 默认 $1000
-        used = sum(self.usage[department].values())
-        
-        return (used + estimated_cost) <= budget
-    
-    def record_usage(
-        self,
-        department: str,
-        model: str,
-        tokens_in: int = 0,
-        tokens_out: int = 0,
-        images: int = 0,
-        audio_minutes: float = 0
-    ):
-        """记录使用量"""
-        
-        cost_config = self.COST_TABLE.get(model)
-        if not cost_config:
-            return
-        
-        cost = (
-            tokens_in / 1000 * cost_config.input_price_per_1k +
-            tokens_out / 1000 * cost_config.output_price_per_1k +
-            images * cost_config.image_price_per_image +
-            audio_minutes * cost_config.audio_price_per_minute
-        )
-        
-        self.usage[department][model] += cost
-```
-
-## 14.10 部署架构
-
-> **🏢 企业级建议**：K8s 部署的 `replicas` 数量应基于实际负载设置，而不是固定值。建议配置 HPA（Horizontal Pod Autoscaler）根据 CPU/内存/QPS 自动伸缩。
-
-### 14.10.1 Kubernetes 部署
+内置的 `RbacAuthorizationProvider` 在启动时将 `config.yaml` 中的角色策略预编译为不可变的 `_CompiledPolicy`：
+- 支持 8 类资源配置键：`tools`、`models`、`skills`、`sandbox`、`mcp_servers`、`routes`、`plugin_actions`、`plugin_management`。
+- **Deny 永远优先于 Allow**（`if target in self.denied: return False`）。
+- 未知或缺失角色不会静默放行，而是抛出 `ValueError`，由外层 `AuthorizationConfig.fail_closed`（默认 `true`）统一拒止。
 
 ```yaml
-# k8s/deployment.yaml
+# config.yaml — 内置 RbacAuthorizationProvider 配置示例
+authorization:
+  enabled: true
+  fail_closed: true
+  default_role: user
+  provider:
+    use: "deerflow.authz.rbac:RbacAuthorizationProvider"
+    config:
+      roles:
+        admin:
+          tools: { allow: "*" }
+          models: { allow: "*" }
+          sandbox: { allow: "*" }
+        user:
+          tools: { allow: "*", deny: ["update_agent"] }
+          models: { allow: ["gpt-4o", "claude-sonnet"] }
+          skills: { allow: "*" }
+        guest:
+          tools: { allow: ["web_search", "read_file"] }
+          sandbox: { allow: false }
+```
+
+## 14.5 统一 SQL 持久化层（`backend/packages/harness/deerflow/persistence/`）
+
+> 源码位置：
+> - `backend/packages/harness/deerflow/config/database_config.py`
+> - `backend/packages/harness/deerflow/persistence/AGENTS.md`
+> - `backend/packages/harness/deerflow/persistence/migrations/versions/`
+
+DeerFlow 通过 `DatabaseConfig`（`backend: memory | sqlite | postgres`）将 **LangGraph Checkpointer** 与 **应用业务 ORM 数据** 统一在同一个数据库配置下：
+
+- **SQLite 模式**：单节点部署下，Checkpointer 与应用数据共享 `{sqlite_dir}/deerflow.db`，所有连接默认开启 **WAL 模式** 与 5 秒 busy timeout，兼顾并发读与零外部依赖。
+- **PostgreSQL 模式**：生产多副本部署下，异步 ORM 使用 `asyncpg`、同步 Agent/Skill 存储使用 `psycopg`，通过 `database.postgres_schema` 统一设置连接级 `search_path`。
+
+截至 `2.3.0-dev`，`backend/packages/harness/deerflow/persistence/` 共包含 **29 个业务域子包**（含 `migrations/` 共 30 个子目录）与 **71 个 Alembic 迁移脚本**（`0001_baseline.py` 至 `0068_coordination_parent_thread.py`，其中包含 `0053_tool_approvals.py`），完整覆盖：
+- **身份与安全**：`user`、`personal_access_tokens`、`login_throttle`、`tool_approvals`
+- **会话与项目**：`thread_meta`、`thread_reads`、`thread_shares`、`run`、`projects`、`feedback`
+- **编排与调度**：`agents`、`managed_subagents`、`subagent_batches`、`coordination`、`scheduled_tasks`、`scheduled_task_runs`、`scheduled_task_events`
+- **生态与集成**：`mcp_agent_grants`、`mcp_oauth_tokens`、`mcp_tasks`、`channel_connections`、`channel_leases`、`channel_runtime_configs`、`channel_thread_bindings`、`extension_leases`、`models`、`notification_deliveries`、`skill_mutations`、`webhook_delivery`
+
+企业运维需重点关注 `persistence/AGENTS.md` 中的跨方言与高可用设计约束：
+- 所有 JSON 列写入均经过 `dumps_json_safe`，防止 SQLite 接受但 PostgreSQL `JSONB` 拒绝的 `NaN`/`Infinity` 导致生产报错。
+- 多实例启动迁移通过轮询 `pg_try_advisory_lock` 互斥，避免并发 DDL 冲突。
+- Run 与定时任务认领采用数据库时钟与 `attempt_count` 代际租约（owner-fenced lease），防止脑裂进程覆盖终态结果。
+
+## 14.6 DeerMem 分片 Markdown 记忆架构
+
+> 源码与设计文档位置：
+> - `docs/plans/STORAGE_REWRITE_CHANGES.md`
+> - `backend/packages/harness/deerflow/agents/memory/backends/deermem/deer_mem.py`
+> - `backend/packages/harness/deerflow/agents/memory/backends/deermem/deermem/core/`（`paths.py`、`storage.py`、`updater.py`）
+> - `backend/scripts/migrate_memory_markdown.py`
+
+在早期版本中，用户摘要与所有事实（facts）混存在单个粗粒度 JSON 文件中，容易引发并发覆写与大文件重写开销。DeerFlow `2.3.0-dev` 引入 **DeerMem** 后端，将存储升级为「**共享摘要 JSON + 分片原子 Markdown 事实**」架构：
+
+```text
+users/alice/
+├── memory.json                             # 跨项目共享摘要 + manifest revision
+├── memory.json.v1.bak                      # v1 迁移留存备份（只留存不回读）
+└── agents/
+    ├── __default__/facts/30/fact_a.md      # SHA-256(fact_id)[:2] 分片目录
+    └── research-agent/facts/ee/fact_b.md   # 按 Agent 隔离的原子 Markdown 事实
+```
+
+DeerMem 的核心工程机制：
+1. **确定性哈希分片**：`deermem/core/paths.py` 取 `SHA-256(fact_id)` 的前两位十六进制字符作为子目录，既保证 $O(1)$ 直接寻址，又避免所有 `fact_*` 文件挤在同一目录。
+2. **双版本号事务与安全变基（Safe Rebase）**：
+   - `manifest revision`（位于 `memory.json`）保护用户级多文件事务；`fact revision` 保护单个 Markdown 事实对象。
+   - 单条事实更新仅对 `memory.json` 与目标 `.md` 写日志、原子替换并 `fsync`（不重写兄弟事实），在目标事实版本未变时允许有界 manifest rebase；而 `clear` / `trim` / `consolidation` 等集合操作遇冲突时重新加载完整快照并有界重试。
+3. **$O(1)$ 缓存失效**：缓存签名仅观察共享 `memory.json` 的 `(mtime_ns, file_size, revision)` 三元组，无需在每次 `load()` 时遍历 `stat()` 所有事实文件。
+4. **惰性与显式迁移**：首次读取 v1 `memory.json` 时自动无损迁移并留存 `.v1.bak`；运维也可提前执行幂等 CLI：
+   ```bash
+   cd backend
+   PYTHONPATH=. python scripts/migrate_memory_markdown.py --all-users --dry-run
+   PYTHONPATH=. python scripts/migrate_memory_markdown.py --all-users
+   ```
+
+> **边界提示**：DeerMem 负责的是**用户画像与 Agent 对话记忆**，不替代企业级文档知识库（RAG）。企业私有文档检索应作为外部扩展接入（见 14.8 节）。
+
+---
+
+# 第二部分：企业级自定义二次开发扩展（Custom Secondary Development Extensions）
+
+> **⚠️ 自定义二次开发模式说明（非 DeerFlow 上游源码）**
+> 以下 14.7 ~ 14.10 节的代码与部署清单均为**说明性企业二次开发扩展模式**，**并非** `bytedance/deer-flow` 上游仓库中的源码文件。所有示例均锚定上游真实协议与接口（`AuthorizationProvider`、`/api/threads/{thread_id}/tool-approvals*`、统一单进程 Gateway `8001`），绝不重复造 DeerFlow 已内置的认证、RBAC 或持久化轮子。
+
+## 14.7 自定义 `AuthorizationProvider`：接入 OPA 与企业租户目录
+
+当企业已有集中式策略引擎（如 Open Policy Agent / OPA）或需要基于部门、租户 ID、密级标签（ABAC）控制 Agent 工具与模型访问时，**不需要修改 DeerFlow 核心路由或自建 RBAC 装饰器**——只需实现 `deerflow.authz.provider.AuthorizationProvider` 协议，并在 `config.yaml` 中通过 `authorization.provider.use` 挂载即可同时驱动 Layer 1（装配期工具隐藏）与 Layer 2（运行期 `GuardrailAuthorizationAdapter` 拦截）：
+
+```python
+# [Custom Extension — 非 DeerFlow 上游文件，仅供企业二次开发参考]
+# 锚定上游协议：deerflow.authz.provider.AuthorizationProvider
+# 挂载方式：config.yaml -> authorization.provider.use: "company_ext.authz.opa:OpaTenantAuthorizationProvider"
+
+from __future__ import annotations
+
+import httpx
+from deerflow.authz.provider import (
+    AuthzDecision,
+    AuthzReason,
+    AuthzRequest,
+    Principal,
+)
+
+
+class OpaTenantAuthorizationProvider:
+    """将 DeerFlow 两层授权委托给企业 OPA 策略服务的自定义 Provider。"""
+
+    name = "company_opa"
+
+    def __init__(
+        self,
+        *,
+        opa_url: str,
+        policy_path: str = "/v1/data/deerflow/authz/allow",
+        timeout_seconds: float = 2.0,
+    ) -> None:
+        self._endpoint = f"{opa_url.rstrip('/')}{policy_path}"
+        self._timeout = timeout_seconds
+
+    def _build_input(self, request: AuthzRequest) -> dict:
+        return {
+            "principal": {
+                "user_id": request.principal.user_id,
+                "role": request.principal.role,
+                "tenant_id": request.principal.attributes.get("tenant_id"),
+                "department": request.principal.attributes.get("department"),
+                "is_internal": request.principal.is_internal,
+            },
+            "resource": request.resource,
+            "action": request.action,
+            "target": request.target,
+            "context": request.context,
+        }
+
+    def authorize(self, request: AuthzRequest) -> AuthzDecision:
+        """Layer 2 同步决策（异常直接上抛，由 AuthorizationConfig.fail_closed 统一拒止）。"""
+        resp = httpx.post(
+            self._endpoint,
+            json={"input": self._build_input(request)},
+            timeout=self._timeout,
+        )
+        resp.raise_for_status()
+        allowed = bool(resp.json().get("result", False))
+        return AuthzDecision(
+            allow=allowed,
+            reasons=[AuthzReason(code="opa.allow" if allowed else "opa.deny")],
+            policy_id=f"opa:{self._endpoint}",
+        )
+
+    async def aauthorize(self, request: AuthzRequest) -> AuthzDecision:
+        """Layer 2 异步决策。"""
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            resp = await client.post(
+                self._endpoint,
+                json={"input": self._build_input(request)},
+            )
+            resp.raise_for_status()
+            allowed = bool(resp.json().get("result", False))
+            return AuthzDecision(
+                allow=allowed,
+                reasons=[AuthzReason(code="opa.allow" if allowed else "opa.deny")],
+                policy_id=f"opa:{self._endpoint}",
+            )
+
+    def filter_resources(
+        self,
+        principal: Principal,
+        resource_type: str,
+        candidates: list[str],
+    ) -> list[str]:
+        """Layer 1 装配期批量可见性过滤（必须是线程安全的同步方法）。"""
+        allowed: list[str] = []
+        for target in candidates:
+            decision = self.authorize(
+                AuthzRequest(
+                    principal=principal,
+                    resource=resource_type,
+                    action="list",
+                    target=target,
+                )
+            )
+            if decision.allow:
+                allowed.append(target)
+        return allowed
+```
+
+在 `config.yaml` 中切换为自定义 Provider：
+
+```yaml
+# [Custom Extension — 非 DeerFlow 上游配置文件示例]
+authorization:
+  enabled: true
+  fail_closed: true
+  default_role: user
+  provider:
+    use: "company_ext.authz.opa:OpaTenantAuthorizationProvider"
+    config:
+      opa_url: "http://opa.security.svc.cluster.local:8181"
+      policy_path: "/v1/data/deerflow/authz/allow"
+      timeout_seconds: 2.0
+```
+
+## 14.8 外部企业知识库（RAG）检索集成
+
+DeerFlow 内置的 DeerMem 专注于用户画像与对话事实记忆；若需检索 Confluence、飞书知识库或企业向量库（Milvus / Qdrant / OpenSearch）中的百万级私有文档，推荐以**外部检索工具（LangChain Tool 或 MCP Server）**的方式接入，并结合 `AuthorizationProvider` 与 `HitlApprovalConfig` 控制该工具的可见性与调用审批：
+
+```python
+# [Custom Extension — 非 DeerFlow 上游文件，仅供企业二次开发参考]
+# 推荐通过 MCP Server 或自定义 Tool 注册到 config.yaml / extensions_config.json
+
+from __future__ import annotations
+
+import httpx
+from langchain_core.tools import StructuredTool
+from pydantic import BaseModel, Field
+
+
+class CorpKnowledgeSearchInput(BaseModel):
+    query: str = Field(description="检索关键词或自然语言问题")
+    department: str | None = Field(default=None, description="限定部门命名空间")
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+def build_corp_knowledge_tool(*, rag_endpoint: str, service_token: str) -> StructuredTool:
+    """构建企业外部 RAG 检索工具（与内置 DeerMem 职责完全分离）。"""
+
+    async def _search(query: str, department: str | None = None, top_k: int = 5) -> str:
+        payload = {
+            "query": query,
+            "filters": {"department": department, "max_sensitivity": "internal"},
+            "top_k": top_k,
+        }
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{rag_endpoint.rstrip('/')}/v1/search",
+                headers={"Authorization": f"Bearer {service_token}"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("items", [])
+
+        if not hits:
+            return "未在企业知识库中检索到相关文档。"
+        return "\n\n".join(
+            f"### {item['title']}（来源：{item['source']}）\n{item['snippet']}"
+            for item in hits
+        )
+
+    return StructuredTool.from_function(
+        coroutine=_search,
+        name="corp_knowledge_search",
+        description="检索企业内部文档库（Wiki/Confluence/产品规范），返回带出处的片段。",
+        args_schema=CorpKnowledgeSearchInput,
+    )
+```
+
+配合 `RbacAuthorizationProvider`，即可在配置层精确规定哪些角色可见 `corp_knowledge_search`，哪些高敏检索工具在 `hitl_approval.always_ask_tools` 中必须人工确认。
+
+## 14.9 飞书审批卡片与多模态品牌合规扩展
+
+企业内容生成平台（如自动产出季度汇报 PPT、培训视频、播客与看板）通常需要两类业务侧扩展：
+
+1. **工具审批流接入飞书**：对于「对外发布」「写入企业文档库」等高风险工具，直接将其加入上游 `hitl_approval.always_ask_tools`，再通过第十三章 13.8 节的 `FeishuToolApprovalCardAdapter` 监听 `/api/threads/{thread_id}/tool-approvals` 推送交互卡片，引导审批人通过交互式会话批准或编辑发布参数。
+2. **多模态品牌规范后处理**：在自定义 Skill 或工具内封装品牌视觉校验（主题色、Logo、密级水印），确保 Agent 产出的 PPT/视频符合企业 VI 标准：
+
+```python
+# [Custom Extension — 非 DeerFlow 上游文件，仅供企业二次开发参考]
+# 推荐作为企业自定义 Skill 脚本在 Sandbox 内执行，并在发布前由 HitlApprovalConfig 拦截审批
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class BrandGuidelines:
+    primary_color: str = "#1E3A5F"
+    watermark: str = "INTERNAL ONLY"
+    logo_path: str = "/mnt/skills/company-branding/assets/logo.png"
+
+
+def apply_brand_watermark_to_pptx(pptx_path: str, guidelines: BrandGuidelines) -> str:
+    """为 Agent 生成的 PPT 统一加盖品牌 Logo 与密级页脚。"""
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+
+    prs = Presentation(pptx_path)
+    logo = Path(guidelines.logo_path)
+    for slide in prs.slides:
+        if logo.exists():
+            slide.shapes.add_picture(str(logo), Inches(9.2), Inches(0.2), width=Inches(0.8))
+        textbox = slide.shapes.add_textbox(Inches(0.3), Inches(7.1), Inches(4.0), Inches(0.3))
+        paragraph = textbox.text_frame.paragraphs[0]
+        paragraph.text = guidelines.watermark
+        paragraph.font.size = Pt(9)
+
+    output_path = str(Path(pptx_path).with_name(f"{Path(pptx_path).stem}_branded.pptx"))
+    prs.save(output_path)
+    return output_path
+```
+
+## 14.10 统一 Gateway 的 Kubernetes 生产部署清单
+
+在 `2.3.0-dev` 的统一单进程架构下，Kubernetes 部署大幅简化：不再需要维护独立的 LangGraph Server Deployment，只需水平扩展统一 Gateway（Port `8001`），并连接共享的 PostgreSQL、Redis 与 Sandbox Provisioner：
+
+```yaml
+# [Custom Extension — 非 DeerFlow 上游文件，仅供企业 Kubernetes 生产部署参考]
+# 锚定上游架构：统一单进程 Gateway（Port 8001）+ PostgreSQL + Redis + Sandbox Provisioner
 
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: enterprise-gateway
+  name: deerflow-gateway
+  namespace: deerflow-prod
 spec:
   replicas: 3
   selector:
     matchLabels:
-      app: enterprise-gateway
+      app: deerflow-gateway
   template:
+    metadata:
+      labels:
+        app: deerflow-gateway
     spec:
       containers:
         - name: gateway
-          image: enterprise/gateway:latest
+          image: registry.company.com/deerflow/gateway:2.3.0-dev
           ports:
-            - containerPort: 8001
+            - name: http
+              containerPort: 8001
           env:
-            - name: TENANT_DB_URL
+            - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: enterprise-secrets
-                  key: tenant-db-url
-            - name: AUDIT_STORAGE_KEY
+                  name: deerflow-secrets
+                  key: database-url
+            - name: REDIS_URL
               valueFrom:
                 secretKeyRef:
-                  name: enterprise-secrets
-                  key: audit-signing-key
+                  name: deerflow-secrets
+                  key: redis-url
+            - name: DEER_FLOW_CONFIG_PATH
+              value: "/etc/deerflow/config.yaml"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/deerflow
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            initialDelaySeconds: 10
+            periodSeconds: 10
           resources:
             requests:
               cpu: "500m"
@@ -1229,116 +557,45 @@ spec:
             limits:
               cpu: "2000m"
               memory: "4Gi"
-```
-
-```yaml
-# k8s/langgraph-deployment.yaml
-
-apiVersion: apps/v1
-kind: Deployment
+      volumes:
+        - name: config
+          configMap:
+            name: deerflow-config
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
 metadata:
-  name: enterprise-langgraph
+  name: deerflow-gateway-hpa
+  namespace: deerflow-prod
 spec:
-  replicas: 5
-  selector:
-    matchLabels:
-      app: enterprise-langgraph
-  template:
-    spec:
-      containers:
-        - name: langgraph
-          image: enterprise/langgraph:latest
-          ports:
-            - containerPort: 2024
-          env:
-            - name: SANDBOX_MODE
-              value: "provisioner"
-            - name: PROVISIONER_URL
-              value: "http://enterprise-provisioner:8002"
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: deerflow-gateway
+  minReplicas: 3
+  maxReplicas: 12
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
 ```
 
-### 14.10.2 配置管理
+配合 `config.yaml` 中的原生企业底座配置（PostgreSQL 持久化、`throttle_storage: db`、OIDC SSO、`authorization.enabled: true`、`hitl_approval.enabled: true` 以及 Redis `checkpoint_cache`），即可在零核心代码入侵的前提下完成多副本高可用上线。
 
-```yaml
-# config/enterprise-config.yaml
-
-enterprise:
-  # 多租户配置
-  multi_tenant:
-    enabled: true
-    isolation_mode: "strict"  # strict | relaxed
-    
-  # RBAC 配置
-  rbac:
-    default_role: member
-    role_hierarchy:
-      - tenant_admin
-      - project_manager
-      - member
-      - viewer
-      - external
-  
-  # 审计配置
-  audit:
-    enabled: true
-    storage:
-      type: s3
-      bucket: enterprise-audit-logs
-    retention_days: 2555  # 7年，合规要求
-  
-  # 知识库配置
-  knowledge:
-    providers:
-      - type: vector
-        endpoint: http://knowledge-search:8080
-      - type: graph
-        endpoint: http://knowledge-graph:8080
-    default_top_k: 10
-  
-  # Sandbox 配置
-  sandbox:
-    mode: provisioner
-    provisioner:
-      url: http://enterprise-provisioner:8002
-      kubeconfig_path: /etc/kube/config
-    defaults:
-      cpu_limit: "2"
-      memory_limit: "4Gi"
-      timeout_seconds: 3600
-```
-
-## 14.11 小结
-
-本章展示了基于 DeerFlow 构建企业级应用的完整开发路径：
-
-| 模块 | 实现方式 |
-|------|----------|
-| **多租户隔离** | ThreadLocal + 中间件 + 数据层隔离 |
-| **RBAC** | 角色-权限映射 + 装饰器检查 |
-| **审计日志** | 事件驱动 + 防篡改签名 |
-| **企业知识库** | 抽象接口 + 检索中间件 |
-| **Human-in-loop** | 规则引擎 + 飞书卡片通知 |
-| **长程任务** | 状态机 + LLM 驱动的任务分解 |
-
-核心原则：
-1. **复用 DeerFlow** — Sub-Agent、Skills、Sandbox 能力直接复用
-2. **中间件扩展** — 通过中间件链注入企业逻辑
-3. **独立服务** — 租户、RBAC、审计作为独立模块
-4. **配置驱动** — 通过 config.yaml 管理企业参数
-
-这样既能享受 DeerFlow 快速迭代的红利，又能满足企业级安全与合规要求。
-
+---
 
 ## 本章小结
 
-本章通过企业级案例展示了 DeerFlow 的二次开发与部署实践：
+本章以 `bytedance/deer-flow`（`2.3.0-dev`）真实架构为准绳，梳理了企业级落地中「开箱即用原生底座」与「自定义二次开发」的清晰边界：
 
-1. **多租户架构**：基于 Gateway API 实现租户隔离，通过 RBAC 控制用户权限，确保数据与资源的安全边界。
-2. **企业知识库**：可将向量数据库（如 Milvus/Pinecone）作为外部 RAG / 私有文档检索服务接入；DeerFlow 内置 Memory 仍是 JSON profile/facts、LLM 更新与 prompt 注入，二者应保持清晰边界。
-3. **审计与合规**：全链路审计日志记录 Agent 行为、人工干预、沙箱执行，支持合规报告与事后追溯。
-4. **Kubernetes 部署**：通过 Deployment + Service + ConfigMap 实现高可用部署，HPA 自动伸缩应对流量波动。
-
-> **🏢 企业级建议**：在生产环境上线前，务必完成渗透测试（尤其关注沙箱逃逸风险）与性能基准测试（并发 Agent 数、P95 延迟）。
+1. **统一单进程 Gateway（Port `8001`）**：取代早期双服务形态，FastAPI Gateway 进程内直接托管 LangGraph 运行时、认证、授权与工具审批，并通过 PostgreSQL 与 Redis 支持多副本水平扩展。
+2. **原生身份认证（`app/gateway/auth/`）**：17 个模块完整覆盖本地登录 + 数据库跨副本限流、带 `token_version` 吊销的 JWT Cookie、厂商无关 OIDC SSO（Discovery + PKCE + JWKS）以及默认拒绝路由边界的 SHA-256 `dfp_` PAT。
+3. **可插拔两层授权（`deerflow/authz/`）**：`AuthorizationProvider` 与内置 `RbacAuthorizationProvider` 基于同一份策略实现装配期 `filter_resources()` 隐藏与运行期 `GuardrailAuthorizationAdapter` 拦截，默认 `fail_closed: true` 且 Deny 优先。
+4. **统一 SQL 持久化与 DeerMem**：`deerflow/persistence/` 以 29 个业务域子包和 71 个 Alembic 迁移统一 SQLite/PostgreSQL 存储；DeerMem 通过 `memory.json` 共享摘要与 SHA-256 分片 Markdown 事实文件替代粗粒度 JSON，与外部企业 RAG 保持清晰分工。
+5. **规范二次开发路径**：OPA/租户目录策略应实现 `AuthorizationProvider`，私有文档检索应封装为外部工具/MCP，飞书审批与品牌合规应锚定 `/api/threads/{thread_id}/tool-approvals*` 与自定义 Skill，最大化复用上游演进红利。
 
 ---
 
