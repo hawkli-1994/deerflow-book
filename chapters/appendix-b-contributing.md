@@ -401,7 +401,7 @@ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 
 - **GitHub Issues**: https://github.com/bytedance/deer-flow/issues
 - **Discussions**: https://github.com/bytedance/deer-flow/discussions
-- **文档**: https://docs.deerflow.tech
+- **文档**: https://github.com/bytedance/deer-flow#readme
 
 ## B.10 企业级应用贡献
 

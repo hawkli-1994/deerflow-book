@@ -2,8 +2,10 @@
 
 **面向硬核开发者的技术深度解析**
 
-[![在线阅读](https://img.shields.io/badge/📖%20在线阅读-DeerFlow%20二次开发-blue?style=for-the-badge)](https://hawkli-1994.github.io/deerflow-book/)
-[![GitHub](https://img.shields.io/badge/GitHub-仓库-black?style=for-the-badge&logo=github)](https://github.com/hawkli-1994/deerflow-book)
+[![在线阅读](https://img.shields.io/badge/在线阅读-GitHub%20Pages-4f46e5?style=flat-square&logo=readthedocs&logoColor=white)](https://hawkli-1994.github.io/deerflow-book/)
+[![GitHub Stars](https://img.shields.io/github/stars/hawkli-1994/deerflow-book?style=flat-square&logo=github&label=Stars)](https://github.com/hawkli-1994/deerflow-book/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/hawkli-1994/deerflow-book?style=flat-square&logo=github&label=Forks)](https://github.com/hawkli-1994/deerflow-book/network/members)
+[![License](https://img.shields.io/github/license/hawkli-1994/deerflow-book?style=flat-square&label=License)](./LICENSE)
 
 > 本书围绕 DeerFlow 2.0，从理论到源码，系统讲解如何进行二次开发。
 > 
@@ -34,8 +36,8 @@
 
 ```bash
 # 克隆 DeerFlow 官方仓库
-git clone https://github.com/bytedance/deerflow.git
-cd deerflow
+git clone https://github.com/bytedance/deer-flow.git
+cd deer-flow
 
 # 使用 Docker Compose 启动全套服务
 docker-compose up -d
