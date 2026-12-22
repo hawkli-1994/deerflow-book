@@ -20,7 +20,7 @@ DeerFlow 的 Agent 核心入口是一个工厂函数：
 from deerflow.agents import make_lead_agent
 
 agent = make_lead_agent(config)
-```python
+```
 
 这个函数完成：
 1. 动态模型选择（支持 thinking / vision）

@@ -4,6 +4,7 @@
   "description": "《DeerFlow 二次开发：理论、架构与源码剖析》- 面向硬核开发者的技术深度解析",
   "scripts": {
     "docs:dev": "vitepress dev",
+    "docs:lint": "node scripts/check-code-fences.mjs",
     "docs:build": "vitepress build",
     "docs:preview": "vitepress preview"
   },

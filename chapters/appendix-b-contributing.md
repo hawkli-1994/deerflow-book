@@ -56,7 +56,7 @@ make docker-start
 make check        # 检查依赖
 make install      # 安装依赖
 make dev          # 启动开发服务
-```bash
+```
 
 ### B.2.2 本地开发依赖
 
@@ -179,7 +179,7 @@ uv run pytest tests/test_agent.py
 
 # 带覆盖率
 uv run pytest --cov=. --cov-report=html
-```python
+```
 
 ### B.4.2 集成测试
 
@@ -248,7 +248,7 @@ async def test_agent_execution(config):
 
 ### B.5.2 文档格式
 
-```markdown
+````markdown
 # 文档标题
 
 简要说明。
@@ -266,7 +266,7 @@ async def test_agent_execution(config):
 ## 相关文档
 
 - 相关文档请参阅各章节源码解析部分
-```bash
+````
 
 ## B.6 Pull Request 流程
 

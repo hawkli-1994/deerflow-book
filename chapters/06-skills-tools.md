@@ -171,7 +171,7 @@ Skill Loader
      │   生成可调用的 Tool
      │
      └── 5. 就绪（Ready）
-```python
+```
 
 ### 6.3.3 Skill Registry
 
@@ -325,7 +325,7 @@ Skill 内容写入
 class ScanResult:
     decision: str   # "allow" | "warn" | "block"
     reason: str     # 扫描结果说明
-```python
+```
 
 **决策类型：**
 
@@ -420,7 +420,7 @@ skills/custom/
 │   └── ...
 └── .history/
     └── my-skill.jsonl   # 历史记录文件
-```sql
+```
 
 ### 6.6.2 历史记录格式
 
@@ -469,7 +469,7 @@ def read_history(name: str) -> list[dict[str, Any]]:
             continue
         records.append(json.loads(line))
     return records
-```python
+```
 
 ### 6.6.4 Skill 目录管理
 
@@ -537,7 +537,7 @@ def ensure_safe_support_path(name: str, relative_path: str) -> Path:
         raise ValueError("Supporting file path must stay within the selected support directory.") from exc
     
     return target
-```python
+```
 
 ### 6.6.6 Skill 名称规范
 
@@ -598,7 +598,7 @@ DeerFlow 支持从 `.skill` 存档文件安装 Skill，内置安全防护和回�
 │  4. 检查重复名称                       │
 │  5. 复制到目标目录                     │
 └────────────────────────────────────────┘
-```python
+```
 
 ### 6.7.2 核心安装函数
 
@@ -738,7 +738,7 @@ def safe_extract_skill_archive(
                         "Skill archive is too large or appears highly compressed."
                     )
                 dst.write(chunk)
-```python
+```
 
 ### 6.7.4 安全检查函数
 

@@ -8,6 +8,7 @@ on:
       - '.github/workflows/**'
       - 'chapters/**'
       - 'analysis/**'
+      - 'scripts/**'
       - '.vitepress/**'
       - 'index.md'
       - 'package.json'
@@ -50,6 +51,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Lint Markdown code fences
+        run: npm run docs:lint
 
       - name: Build with VitePress
         run: npm run docs:build
