@@ -1,0 +1,58 @@
+name: 新章节 / 内容建议
+description: 提议新增章节、跟进 DeerFlow 上游新特性、补充架构深挖或改进现有内容
+title: "[内容建议] "
+labels: ["enhancement", "documentation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出新章节选题、架构深度解析方向或 DeerFlow 上游新特性的跟进建议！
+
+  - type: dropdown
+    id: suggestion-type
+    attributes:
+      label: 建议类型
+      description: 请选择最符合的建议方向
+      options:
+        - 新增独立章节
+        - 跟进 DeerFlow 上游新特性 / 版本变更
+        - 现有章节深化（源码剖析 / 架构图 / 原理说明）
+        - 补充实战案例或完整代码示例
+        - 网站体验与阅读功能改进
+        - 其他建议
+    validations:
+      required: true
+
+  - type: input
+    id: target-topic
+    attributes:
+      label: 主题或关联章节
+      description: 请简述期望新增的主题或需要改进的现有章节
+      placeholder: "例如：补充 Sandbox Provisioner K8s 部署源码解析"
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: 详细说明与期望收获
+      description: 请说明你希望看到哪些内容、覆盖哪些核心源码或解决什么实际开发痛点
+      placeholder: "请描述期望覆盖的核心模块、场景或关键问题..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: references
+    attributes:
+      label: 参考资料 / 上游链接（可选）
+      description: 如有相关的上游 PR、Issue、文档或源码路径，请贴在这里
+      placeholder: "https://github.com/bytedance/deer-flow/..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: willing-to-contribute
+    attributes:
+      label: 参与意愿（可选）
+      options:
+        - label: 我愿意协助起草相关内容或提交 Pull Request

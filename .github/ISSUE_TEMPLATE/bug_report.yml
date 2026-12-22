@@ -1,0 +1,82 @@
+name: 内容勘误 / 网站问题
+description: 报告错别字、源码偏差、代码示例错误、断链或 VitePress 站点渲染问题
+title: "[勘误/问题] "
+labels: ["bug", "documentation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢你帮助提升本书质量！请尽量提供准确的章节或页面链接，以便我们快速定位和修复。
+        如果你要反馈的是 DeerFlow 框架本身的 Bug，请前往上游仓库 [bytedance/deer-flow](https://github.com/bytedance/deer-flow/issues)。
+
+  - type: dropdown
+    id: issue-type
+    attributes:
+      label: 问题类型
+      description: 请选择最符合本次反馈的类别
+      options:
+        - 错别字 / 表达不通顺 / 排版格式
+        - 与 DeerFlow 最新源码不一致
+        - 代码示例错误或无法运行
+        - 链接失效（断链 / 导航错误）
+        - 网站渲染异常（代码块错乱、样式或搜索问题）
+        - 其他问题
+    validations:
+      required: true
+
+  - type: dropdown
+    id: chapter
+    attributes:
+      label: 涉及章节 / 位置
+      description: 请选择问题所在的章节或页面
+      options:
+        - 首页 / README / 导航目录
+        - 第一章 · 引言
+        - 第二章 · 核心概念
+        - 第三章 · 架构总览
+        - 第四章 · 项目结构
+        - 第五章 · Agent 核心
+        - 第六章 · Skills 与 Tools
+        - 第七章 · Sub-Agent 体系
+        - 第八章 · Sandbox 环境
+        - 第九章 · Memory 系统
+        - 第十章 · Context Engineering
+        - 第十一章 · MCP Server 集成
+        - 第十二章 · 自定义 Skill 开发
+        - 第十三章 · Human-in-the-Loop
+        - 第十四章 · 企业级应用案例
+        - 第十五章 · 流式架构
+        - 附录 A · 配置参考
+        - 附录 B · 贡献指南
+        - 附录 C · 代码示例
+        - 附录 D · 术语表
+        - 整站构建 / CI / 其他
+    validations:
+      required: true
+
+  - type: input
+    id: page-url
+    attributes:
+      label: 页面链接或文件路径
+      description: 请提供在线阅读页面 URL 或仓库内的相对文件路径（如 chapters/05-agent-core.md）
+      placeholder: "https://hawkli-1994.github.io/deerflow-book/chapters/05-agent-core.html"
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 请具体描述发现的问题（如原文片段、错误表现或与源码不符的细节）
+      placeholder: "例如：第 5.2 节中提到的某文件路径在上游仓库已迁移至 ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: 建议修改方案（可选）
+      description: 如果你有明确的修正建议或上游源码参考链接，欢迎补充；也欢迎直接提交 PR！
+      placeholder: "例如：建议修改为 ...（参考 https://github.com/bytedance/deer-flow/...）"
+    validations:
+      required: false
