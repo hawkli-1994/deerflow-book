@@ -76,7 +76,7 @@ class PPTGenerator:
             p.font.size = Pt(18)
             p.space_after = Pt(12)
             p.level = 0
-```python
+```
 
 ---
 
@@ -213,7 +213,7 @@ class ImageGenerator:
         
         prefix = style_prefixes.get(style, "")
         return f"{prefix}{prompt}"
-```python
+```
 
 ---
 
