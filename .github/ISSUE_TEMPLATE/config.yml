@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 📖 在线阅读《DeerFlow 二次开发》
+    url: https://hawkli-1994.github.io/deerflow-book/
+    about: 访问 VitePress 在线书籍站点，支持全文搜索与目录导航
+  - name: 🚀 DeerFlow 上游官方仓库（bytedance/deer-flow）
+    url: https://github.com/bytedance/deer-flow/issues
+    about: 如果你要反馈 DeerFlow 框架本身的代码 Bug 或功能请求，请前往上游官方仓库
