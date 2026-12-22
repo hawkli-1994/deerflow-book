@@ -7,7 +7,16 @@ export default defineConfig({
   lang: 'zh-CN',
   
   head: [
-    ['link', { rel: 'icon', href: '/favicon.ico' }]
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/deerflow-book/favicon.svg' }],
+    ['meta', { property: 'og:type', content: 'website' }],
+    ['meta', { property: 'og:title', content: 'DeerFlow 二次开发：理论、架构与源码剖析' }],
+    ['meta', { property: 'og:description', content: '面向硬核开发者的技术深度解析 — 围绕 DeerFlow 2.0，从理论到源码，系统讲解如何进行二次开发。' }],
+    ['meta', { property: 'og:url', content: 'https://hawkli-1994.github.io/deerflow-book/' }],
+    ['meta', { property: 'og:site_name', content: 'DeerFlow 二次开发' }],
+    ['meta', { property: 'og:locale', content: 'zh_CN' }],
+    ['meta', { name: 'twitter:card', content: 'summary' }],
+    ['meta', { name: 'twitter:title', content: 'DeerFlow 二次开发：理论、架构与源码剖析' }],
+    ['meta', { name: 'twitter:description', content: '面向硬核开发者的技术深度解析 — 围绕 DeerFlow 2.0，从理论到源码，系统讲解如何进行二次开发。' }]
   ],
 
   themeConfig: {
@@ -81,7 +90,8 @@ export default defineConfig({
     },
 
     outline: {
-      label: '目录'
+      level: [2, 3],
+      label: '本页目录'
     },
 
     lastUpdated: {
@@ -118,6 +128,10 @@ export default defineConfig({
   srcDir: '.',
   outDir: '.vitepress/dist',
   base: '/deerflow-book/',
+
+  sitemap: {
+    hostname: 'https://hawkli-1994.github.io/deerflow-book/'
+  },
   
   // Markdown 配置
   markdown: {
