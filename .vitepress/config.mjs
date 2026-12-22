@@ -10,13 +10,13 @@ export default defineConfig({
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/deerflow-book/favicon.svg' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:title', content: 'DeerFlow 二次开发：理论、架构与源码剖析' }],
-    ['meta', { property: 'og:description', content: '面向硬核开发者的技术深度解析 — 围绕 DeerFlow 2.0，从理论到源码，系统讲解如何进行二次开发。' }],
+    ['meta', { property: 'og:description', content: '面向硬核开发者的技术深度解析 — 围绕 DeerFlow 2.0–2.3，从理论到源码，系统讲解如何进行二次开发。' }],
     ['meta', { property: 'og:url', content: 'https://hawkli-1994.github.io/deerflow-book/' }],
     ['meta', { property: 'og:site_name', content: 'DeerFlow 二次开发' }],
     ['meta', { property: 'og:locale', content: 'zh_CN' }],
     ['meta', { name: 'twitter:card', content: 'summary' }],
     ['meta', { name: 'twitter:title', content: 'DeerFlow 二次开发：理论、架构与源码剖析' }],
-    ['meta', { name: 'twitter:description', content: '面向硬核开发者的技术深度解析 — 围绕 DeerFlow 2.0，从理论到源码，系统讲解如何进行二次开发。' }]
+    ['meta', { name: 'twitter:description', content: '面向硬核开发者的技术深度解析 — 围绕 DeerFlow 2.0–2.3，从理论到源码，系统讲解如何进行二次开发。' }]
   ],
 
   themeConfig: {
@@ -62,6 +62,15 @@ export default defineConfig({
           { text: '第十三章 · Human-in-the-Loop', link: '/chapters/13-human-in-the-loop' },
           { text: '第十四章 · 企业级应用案例', link: '/chapters/14-enterprise-cases' },
           { text: '第十五章 · 流式架构', link: '/chapters/15-streaming-architecture' }
+        ]
+      },
+      {
+        text: '第四部分：平台扩展与多端生态',
+        items: [
+          { text: '第十六章 · 全栈插件体系与 Capability Center', link: '/chapters/16-plugins-capability-center' },
+          { text: '第十七章 · IM 渠道集成与定时任务调度', link: '/chapters/17-im-channels-scheduled-tasks' },
+          { text: '第十八章 · Computer Use 与智能浏览器控制', link: '/chapters/18-computer-use-browser-control' },
+          { text: '第十九章 · Terminal Workbench、Projects 与会话分享', link: '/chapters/19-tui-projects-sharing' }
         ]
       },
       {

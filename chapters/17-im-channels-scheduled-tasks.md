@@ -344,4 +344,4 @@ def redact_egress_text(text: str) -> str:
 
 ---
 
-**导航**：上一章 [第十六章 · 全栈插件体系与 Capability Center](./16-plugins-capability-center.md) ｜ 下一章 [附录 A · 配置项速查表](./appendix-a-config.md)
+**导航**：上一章 [第十六章 · 全栈插件体系与 Capability Center](./16-plugins-capability-center.md) ｜ 下一章 [第十八章 · Computer Use 与智能浏览器控制](./18-computer-use-browser-control.md)

@@ -7,7 +7,7 @@
 [![GitHub Forks](https://img.shields.io/github/forks/hawkli-1994/deerflow-book?style=flat-square&logo=github&label=Forks)](https://github.com/hawkli-1994/deerflow-book/network/members)
 [![License](https://img.shields.io/github/license/hawkli-1994/deerflow-book?style=flat-square&label=License)](./LICENSE)
 
-> 本书围绕 DeerFlow 2.0，从理论到源码，系统讲解如何进行二次开发。
+> 本书围绕 DeerFlow 2.0–2.3（`bytedance/deer-flow` `2.3.0-dev`），从理论到源码，系统讲解如何进行二次开发。
 > 
 > 所有代码示例均基于真实源码，确保与 DeerFlow 实现保持一致。
 
@@ -108,6 +108,15 @@ cp extensions_config.example.json extensions_config.json
 | [第十四章 · 企业级应用案例](./chapters/14-enterprise-cases.md) | 多租户隔离、RBAC、审计系统、**多模态内容平台**、知识库集成 | - |
 | [第十五章 · 流式架构](./chapters/15-streaming-architecture.md) ✅ | **五层流式管道**、**StreamBridge**（Memory/Redis）、**SSE 协议与断线重连**、**前端 useStream Hook** | `runtime/stream_bridge/`, `gateway/routers/thread_runs.py`, `frontend/src/core/threads/hooks.ts` |
 
+### 第四部分：平台扩展与多端生态 ⭐️
+
+| 章节 | 内容亮点 | 源码文件 |
+|------|----------|----------|
+| [第十六章 · 全栈插件体系与 Capability Center](./chapters/16-plugins-capability-center.md) ✅ | **`deerflow_extension_api` 契约**、**前端资源内存快照与 CSP 沙箱**、**Capability Center 个人/平台隔离** | `packages/extension-api/`, `deerflow/capabilities/` |
+| [第十七章 · IM 渠道集成与定时任务调度](./chapters/17-im-channels-scheduled-tasks.md) ✅ | **8+ 出站 IM 网关**、**`channel_connections` 绑定与多副本租约**、**公平定时调度与脱敏主动推送** | `app/channels/`, `app/scheduler/` |
+| [第十八章 · Computer Use 与智能浏览器控制](./chapters/18-computer-use-browser-control.md) ✅ | **HITL 门控桌面控制（CUA）**、**Playwright `[ref]` 寻址与 DNS 固定 SSRF 防护**、**Browser Live 二进制流** | `community/cua/`, `community/browser_automation/`, `gateway/routers/browser.py` |
+| [第十九章 · Terminal Workbench、Projects 与会话分享](./chapters/19-tui-projects-sharing.md) ✅ | **嵌入式 Textual TUI 与无头模式**、**Projects 指令与受追踪 Project Memory**、**`/share/<token>` 只读快照与工作区 Fork** | `deerflow/tui/`, `gateway/routers/projects.py`, `gateway/share_snapshot.py` |
+
 ### 附录
 
 - [附录 A · 配置参考](./chapters/appendix-a-config.md) - 完整配置示例
@@ -135,7 +144,17 @@ cp extensions_config.example.json extensions_config.json
 
 **🏢 企业级应用开发者**
 ```
-第五章 → 第八章 → 第九章 → 第十三章 → 第十四章 (生产环境)
+第五章 → 第八章 → 第九章 → 第十三章 → 第十四章 → 第十五章 (生产环境与流式架构)
+```
+
+**🧩 插件与平台扩展开发者**
+```
+第四章 → 第六章 → 第十一章 → 第十六章 → 第十九章 (全栈插件、Capability Center 与多端工作流)
+```
+
+**🤖 平台运维与多端自动化工程师**
+```
+第三章 → 第八章 → 第十三章 → 第十七章 → 第十八章 (IM 渠道、定时调度、Computer Use 与浏览器控制)
 ```
 
 **🔬 源码贡献者**
@@ -158,11 +177,14 @@ cp extensions_config.example.json extensions_config.json
 
 ### 2026-12-22 重大更新
 
-新增流式架构深度解析章节，并完善全书导航与贡献流程：
+全面同步上游 `bytedance/deer-flow`（`2.3.0-dev`）源码，新增第四部分（平台扩展与多端生态）及第十五章流式架构：
 
 | 章节 | 更新内容 |
 |------|----------|
+| **Chapters 03–14** | 全面同步上游 `2.3.0-dev` 嵌入式运行时、中间件体系、Skills/MCP、Sandbox/Memory、Sub-Agent/Context 与 HITL/企业实践 |
 | **Chapter 15** | 新增《流式架构》章节，深入剖析 Agent Worker → StreamBridge → Gateway SSE → Nginx → Frontend 五层流式事件管道 |
+| **Part IV (Chapters 16–19)** | 新增《第四部分：平台扩展与多端生态》，完整覆盖 DeerFlow 2.1–2.3 八大平台子系统：全栈插件与 Capability Center、IM 渠道与定时任务、Computer Use 与智能浏览器控制、Terminal Workbench / Projects / 会话分享 |
+| **Appendix A/D** | 同步更新 DeerFlow 2.3 全量配置项参考与新增核心术语 |
 
 ### 2026-06-21 重大更新
 
@@ -216,7 +238,7 @@ cp extensions_config.example.json extensions_config.json
 
 ## 📌 版本信息
 
-- **DeerFlow 版本**: 2.0
+- **DeerFlow 版本**: 2.0–2.3 (`bytedance/deer-flow` `2.3.0-dev`)
 - **书籍版本**: 2026.12
 - **最后更新**: 2026-12-22
 
