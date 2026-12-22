@@ -86,46 +86,64 @@ agents:
     recursion_limit: 100
 
 #========================================
-# Sandbox 配置
+# Sandbox 配置（SandboxConfig 顶层扁平字段）
 #========================================
 sandbox:
-  # 沙箱模式：local | docker | provisioner
-  mode: docker
-  
-  # Local 模式配置
-  local:
-    enabled: true
-    # 无需额外配置，直接在宿主机执行
-  
-  # Docker 模式配置
-  docker:
-    enabled: true
-    image: deer-flow-sandbox:latest
-    # 资源限制
-    resources:
-      cpu_limit: "2"
-      memory_limit: "4g"
-    # 网络配置
-    network: bridge
-    # 存储卷
-    volumes:
-      - type: bind
-        source: ./workspace
-        target: /mnt/user-data
-  
-  # Provisioner (K8s) 模式配置
-  provisioner:
-    enabled: false
-    provisioner_url: https://provisioner.example.com:8002
-    kubeconfig: ~/.kube/config
-    # 默认资源限制
-    defaults:
-      cpu_limit: "2"
-      memory_limit: "4g"
-      timeout_seconds: 3600
-    # 镜像预拉取
-    prepull_images:
-      - deer-flow-sandbox:latest
+  # Provider 类路径（必填；Python Catalog 也支持 8 个短 ID，详见下方 8-Provider 速查表）
+  # 默认：deerflow.sandbox.local:LocalSandboxProvider（仅工作区文件工具，不执行宿主机 Bash）
+  # 隔离执行 Bash 请选用 AIO 或其他隔离型 Provider：
+  use: deerflow.community.aio_sandbox:AioSandboxProvider
+  # 容器镜像（AIO 推荐固定 semver 版本 1.11.0，避免冻结的 :latest）
+  image: enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:1.11.0
+  # 容器基础端口（默认 8080）与容器名前缀（默认 deer-flow-sandbox）
+  port: 8080
+  container_prefix: deer-flow-sandbox
+  # 并发容量上限与空闲超时（秒，默认 600；设为 0 禁用空闲回收）
+  replicas: 3
+  idle_timeout: 600
+  # 复用前自动替换已崩溃的缓存容器（默认 true，startup-only）
+  auto_restart: true
+  # 投机预热（仅 AioSandboxProvider / VeFaaSSandboxProvider 生效，默认关闭）
+  prewarm: false
+  prewarm_max_concurrent: 1
+  # 容量溢出策略（E2B 默认 wait，支持 wait | reject | burst；OpenSandbox 支持 wait 软上限与 reject 硬上限）
+  overflow_policy: wait
+  acquire_timeout: 30
+  burst_limit: 0
+  # 工具输出截断上限（字符数，0 表示禁用）与单条命令超时（秒，默认 600）
+  bash_output_max_chars: 20000
+  read_file_output_max_chars: 50000
+  ls_output_max_chars: 20000
+  bash_command_timeout: 600
+  # 远程 K8s Provisioner 模式（非空 provisioner_url 即启用，无需嵌套 sandbox.provisioner 块）
+  # provisioner_url: http://provisioner:8002
+  # provisioner_api_key: $PROVISIONER_API_KEY
+  # thread_data_mounts: true
+  # 本地 Docker AIO 出站网络策略（open | isolated | allowlist；需 Docker Engine 28+）
+  network:
+    mode: open
+    allow_domains: []
+    approval: prompt
+    temporary_grant_ttl: 300
+    proxy_image: ghcr.io/bytedance/deer-flow-sandbox-network-proxy:latest
+  # 多实例共享所有权（单实例可省略，默认为 memory；多 Worker 共享 AIO/E2B 必须设为 redis）
+  # ownership:
+  #   type: redis                    # memory | redis
+  #   redis_mode: standalone         # standalone | cluster（仅启动期生效）
+  #   redis_url: $DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL
+  #   # redis_cluster_nodes:         # cluster 模式可选发现种子节点
+  #   #   - redis-1:6379
+  #   renewal_interval_seconds: 30.0
+  #   ttl_multiplier: 4.0
+  #   key_prefix: deerflow:sandbox:owner
+  # 自定义宿主机目录挂载（不可覆盖 /mnt/user-data、/mnt/acp-workspace、/mnt/skills 等保留前缀）
+  # mounts:
+  #   - host_path: /abs/path/on/host
+  #     container_path: /mnt/shared
+  #     read_only: true
+  # 注入沙箱的环境变量（以 $ 开头的值在加载时解析自宿主机环境变量）
+  # environment:
+  #   AIO_BASH_MAX_SESSIONS: "50"
 
 #========================================
 # 社区工具配置
@@ -205,6 +223,21 @@ langsmith:
   tracing:
     sandbox: false  # 是否追踪沙箱执行
 ```
+
+### 内置 Sandbox Provider 速查表（`sandbox.use`）
+
+> **说明**：`sandbox.allow_host_bash` 已弃用并被 `LocalSandboxProvider` 忽略；需要执行 Bash 时请从下表选择隔离型 Provider。Docker Compose 启动器与部分辅助脚本在 Phase 1 仍要求填写完整 `pkg.mod:Class` 类路径。
+
+| 短 ID | 规范 `sandbox.use` 类路径 | 隔离 Bash | 预热 (`prewarm`) | 说明 |
+|-------|---------------------------|-----------|------------------|------|
+| `local` | `deerflow.sandbox.local:LocalSandboxProvider` | 否 | 否 | 仅工作区文件工具，不执行宿主机 Shell |
+| `aio` | `deerflow.community.aio_sandbox:AioSandboxProvider` | 是 | 是 | Docker / Apple Container 或 K8s Provisioner |
+| `vefaas` | `deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider` | 是 | 是 | BytePlus veFaaS 无服务器云端 AIO 沙箱 |
+| `opensandbox` | `deerflow.community.opensandbox:OpenSandboxProvider` | 是 | 否 | OpenSandbox 远程/K8s 沙箱 |
+| `e2b` | `deerflow.community.e2b_sandbox:E2BSandboxProvider` | 是 | 否 | E2B 云端微虚拟机（支持 `wait`/`reject`/`burst`） |
+| `boxlite` | `deerflow.community.boxlite:BoxliteProvider` | 是 | 否 | BoxLite OCI 轻量微虚拟机 |
+| `boxd` | `deerflow.community.boxd_sandbox:BoxdSandboxProvider` | 是 | 否 | boxd 托管隔离虚拟机 |
+| `tenki` | `deerflow.community.tenki:TenkiSandboxProvider` | 是 | 否 | Tenki 云端沙箱（SDK 1.4.0+） |
 
 ## A.2 extensions_config.json 完整配置
 
@@ -345,22 +378,48 @@ make config-upgrade
 
 ## A.6 企业级扩展配置
 
-DeerFlow 2.0 的内置 Memory 配置围绕 JSON profile/facts、LLM 更新队列与 prompt 注入展开；它不包含 embedding 模型、向量数据库或相似度检索配置。
+DeerFlow 2.3 的内置 Memory 采用可插拔 `MemoryManager` 架构，顶层仅保留宿主共享字段（`MemoryConfig`），后端私有参数统一置于 `memory.backend_config`。默认后端 `deermem`（DeerMem v2）使用目录型 `storage_path`、`memory.json` 全局摘要、`agents/{agent_name}/facts/` 分片 Markdown 事实与默认 SQLite FTS5/BM25 词法索引；它不包含外部 Embedding 模型或向量数据库配置。
 
 ```yaml
 memory:
+  # 宿主共享字段（MemoryConfig）
   enabled: true
-  storage_path: memory.json
-  debounce_seconds: 30
-  model_name: null
-  max_facts: 100
-  fact_confidence_threshold: 0.7
+  mode: middleware                       # middleware（默认）| tool（需后端支持 search()）
   injection_enabled: true
-  max_injection_tokens: 2000
-  token_counting: tiktoken
+  shutdown_flush_timeout_seconds: 30.0   # 优雅停机排空预算（1.0–300.0 秒）
+  manager_class: deermem                 # deermem | noop | openviking | mem0 | honcho 或 pkg.mod:Cls
+  prescreen:
+    mode: "off"                          # off | shadow | enforce
+  signal_classification:
+    mode: "off"                          # off | shadow | hints
+    combine: auto                        # auto | always | never
+
+  # 后端私有字段（DeerMemConfig）
+  backend_config:
+    storage_path: ""                     # 空值 = runtime_home；非空必须为数据根目录（不可填 memory.json 文件）
+    storage_class: file                  # file | markdown | 自定义 MemoryStorage 类路径
+    retrieval_adapter: fts5              # fts5（默认）| ""（禁用，回退子串匹配）
+    retrieval_index_path: ""             # 空值 = {storage_path}/.retrieval；多实例应指向本地磁盘
+    retrieval_relevance_enabled: false   # true 启用 IDF 词法相关性排序
+    debounce_seconds: 30
+    max_wait_seconds: 300
+    max_facts: 100
+    fact_confidence_threshold: 0.7
+    fact_eviction_policy: confidence     # confidence | hybrid-v1
+    fact_dedup_enabled: false
+    max_injection_tokens: 2000
+    token_counting: tiktoken             # tiktoken | char
+    guaranteed_categories:
+      - correction
+    guaranteed_token_budget: 500
+    staleness_review_enabled: true
+    staleness_age_days: 90
+    staleness_protected_categories:
+      - correction
+    consolidation_enabled: false
 ```
 
-企业知识库、向量检索和图谱检索应作为外部 RAG 服务接入，不应与内置 Memory 的用户 profile/facts 混为同一层。
+企业知识库、向量检索和图谱检索应作为外部 RAG 服务接入，不应与内置 Memory 的用户摘要/分片事实混为同一层。
 
 ```yaml
 # 企业级配置扩展
